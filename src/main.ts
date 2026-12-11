@@ -33,6 +33,8 @@ interface FileSnapshot {
 	textContent: string | null;
 }
 
+type SnapshotDict = { [path: string]: FileSnapshot };
+
 interface VaultChangeEntry {
 	path: string;
 	kind: "created" | "modified" | "deleted";
@@ -764,8 +766,8 @@ class AntigravityChatView extends ItemView {
 		}
 	}
 
-	private async captureVaultSnapshot(): Promise> {
-		const map = new Map<string, FileSnapshot>();
+	private async captureVaultSnapshot(): Promise<SnapshotDict> {
+		const map: SnapshotDict = {};
 		const files = this.app.vault.getFiles();
 
 		for (const file of files) {
@@ -779,18 +781,18 @@ class AntigravityChatView extends ItemView {
 					textContent = null;
 				}
 			}
-			map.set(file.path, {
+			map[file.path] = {
 				path: file.path,
 				mtime: file.stat.mtime,
 				size: file.stat.size,
 				textContent,
-			});
+			};
 		}
 		return map;
 	}
 
 	private computeVaultChanges(
-		beforeMap: Map<string, FileSnapshot>
+		beforeMap: SnapshotDict
 	): VaultChangeEntry[] {
 		const changes: VaultChangeEntry[] = [];
 		const afterFiles = this.app.vault
@@ -800,31 +802,31 @@ class AntigravityChatView extends ItemView {
 
 		for (const file of afterFiles) {
 			afterPaths.add(file.path);
-			const prev = beforeMap.get(file.path);
-			if (!prev) {
+			const hasPrev = Object.prototype.hasOwnProperty.call(beforeMap, file.path);
+			if (!hasPrev) {
 				changes.push({
 					path: file.path,
 					kind: "created",
 					previousText: null,
 				});
-			} else if (
-				file.stat.mtime !== prev.mtime ||
-				file.stat.size !== prev.size
-			) {
-				changes.push({
-					path: file.path,
-					kind: "modified",
-					previousText: prev.textContent,
-				});
+			} else {
+				const prev = beforeMap[file.path];
+				if (file.stat.mtime !== prev.mtime || file.stat.size !== prev.size) {
+					changes.push({
+						path: file.path,
+						kind: "modified",
+						previousText: prev.textContent,
+					});
+				}
 			}
 		}
 
-		for (const [oldPath, prev] of beforeMap.entries()) {
+		for (const oldPath of Object.keys(beforeMap)) {
 			if (!afterPaths.has(oldPath)) {
 				changes.push({
 					path: oldPath,
 					kind: "deleted",
-					previousText: prev.textContent,
+					previousText: beforeMap[oldPath].textContent,
 				});
 			}
 		}
