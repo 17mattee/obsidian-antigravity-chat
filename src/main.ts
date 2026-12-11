@@ -16,7 +16,7 @@ import {
 import type { ChildProcess } from "child_process";
 
 const VIEW_TYPE_ANTIGRAVITY = "antigravity-chat-view";
-const PROCESS_TIMEOUT_MS = 180_000;
+const PROCESS_TIMEOUT_MS = 600_000;
 
 type AgentMode = "plan" | "accept-edits" | "auto";
 
@@ -41,18 +41,25 @@ interface AntigravitySettings {
 
 const DEFAULT_SETTINGS: AntigravitySettings = {
 	binaryPath: "",
-	defaultMode: "plan",
+	defaultMode: "auto",
 	selectedModel: "",
 	includeActiveNote: true,
-	vaultSafetyGuard: true,
+	vaultSafetyGuard: false,
 	cachedModels: [],
 };
 
-const VAULT_SAFETY_RULES = [
-	"Regole di sicurezza Obsidian (vincolanti):",
-	"- Non leggere, modificare o eliminare mai file nella cartella .obsidian/.",
-	"- Non rinominare né eliminare file .md esistenti (romperebbe i wikilink).",
-	"- Quando modifichi una nota, mantieni intatti frontmatter YAML (---) e formule LaTeX ($...$, $$...$$).",
+const DIRECT_EDIT_INSTRUCTIONS = [
+	"Modalità operativa diretta nel vault Obsidian:",
+	"- Quando l'utente chiede di creare, modificare, riorganizzare, rinominare, eliminare o convertire file (Markdown, Canvas, PDF, immagini, documenti o altri file nel vault), applica direttamente le modifiche ai file su disco usando i tuoi tool (write_to_file, replace_file_content, multi_replace_file_content, run_command, ecc.).",
+	"- Non incollare in chat l'intero contenuto riscritto della nota se lo hai già applicato al file: rispondi in chat solo con un riepilogo sintetico e preciso delle operazioni eseguite.",
+	"- Per file binari o non testuali (PDF, immagini, DOCX, XLSX, ecc.), puoi ispezionarli con view_file oppure elaborarlosi/generarli tramite run_command (Python o utility macOS come textutil, sips, ecc.) direttamente nella directory del vault.",
+	"- Quando modifichi note Markdown esistenti, preserva l'eventuale frontmatter YAML (---) e la sintassi LaTeX ($...$, $$...$$) salvo diversa richiesta.",
+].join("\n");
+
+const OPTIONAL_VAULT_SAFETY_RULES = [
+	"Restrizioni attive (su richiesta dell'utente):",
+	"- Non leggere, modificare o eliminare file nella cartella .obsidian/.",
+	"- Non rinominare né eliminare file .md esistenti.",
 ].join("\n");
 
 function stripAnsi(text: string): string {
@@ -215,7 +222,7 @@ class AntigravityChatView extends ItemView {
 	private mentionMatches: TFile[] = [];
 	private mentionSelectedIndex = 0;
 
-	private lastMarkdownFile: TFile | null = null;
+	private lastActiveFile: TFile | null = null;
 	private lastSelectionText = "";
 
 	constructor(leaf: WorkspaceLeaf, plugin: AntigravityChatPlugin) {
@@ -244,7 +251,7 @@ class AntigravityChatView extends ItemView {
 
 		const container = viewContent.createDiv({ cls: "ag-chat-container" });
 
-		this.syncActiveMarkdownState();
+		this.syncActiveFileState();
 
 		// Header
 		const header = container.createDiv({ cls: "ag-header" });
@@ -257,9 +264,9 @@ class AntigravityChatView extends ItemView {
 		const modeSelect = controls.createEl("select", { cls: "ag-select" });
 		modeSelect.title = "Modalità agente";
 		const modes: Array<{ value: AgentMode; label: string }> = [
-			{ value: "plan", label: "Plan" },
-			{ value: "accept-edits", label: "Edit" },
 			{ value: "auto", label: "Auto" },
+			{ value: "accept-edits", label: "Edit" },
+			{ value: "plan", label: "Plan" },
 		];
 		for (const m of modes) {
 			const opt = modeSelect.createEl("option", { value: m.value, text: m.label });
@@ -307,8 +314,10 @@ class AntigravityChatView extends ItemView {
 		const showEmptyState = () => {
 			messagesEl.empty();
 			const empty = messagesEl.createDiv({ cls: "ag-empty-state" });
-			empty.createDiv({ cls: "ag-empty-title", text: "Chiedi al tuo vault" });
-			empty.createDiv({ text: "Usa @ per citare una nota o seleziona del testo" });
+			empty.createDiv({ cls: "ag-empty-title", text: "Chiedi o modifica nel vault" });
+			empty.createDiv({
+				text: "Usa @ per citare note, PDF o immagini — le modifiche vengono applicate ai file",
+			});
 			scrollBottomBtn.removeClass("is-visible");
 		};
 		showEmptyState();
@@ -321,7 +330,7 @@ class AntigravityChatView extends ItemView {
 				evt.preventDefault();
 				const href = link.getAttribute("data-href") || link.getAttribute("href");
 				if (href) {
-					const sourcePath = this.lastMarkdownFile?.path ?? "";
+					const sourcePath = this.lastActiveFile?.path ?? "";
 					this.app.workspace.openLinkText(href, sourcePath, false);
 				}
 			}
@@ -340,7 +349,7 @@ class AntigravityChatView extends ItemView {
 			showEmptyState();
 		};
 
-		// Composer + menu @
+		// Composer + menu @ (tutti i file del vault: md, pdf, immagini, canvas, ecc.)
 		const composerWrap = container.createDiv({ cls: "ag-composer-wrap" });
 		const mentionMenu = composerWrap.createDiv({ cls: "ag-mention-menu" });
 		this.mentionMenuEl = mentionMenu;
@@ -348,7 +357,7 @@ class AntigravityChatView extends ItemView {
 		const composer = composerWrap.createDiv({ cls: "ag-composer" });
 		const textarea = composer.createEl("textarea", {
 			cls: "ag-textarea",
-			attr: { placeholder: "Chiedi a Gemini...", rows: "2" },
+			attr: { placeholder: "Chiedi o modifica nel vault...", rows: "2" },
 		});
 
 		const autoResize = () => {
@@ -388,12 +397,16 @@ class AntigravityChatView extends ItemView {
 
 			const query = match[1].toLowerCase();
 			const files = this.app.vault
-				.getMarkdownFiles()
-				.filter(
-					(f) =>
-						f.basename.toLowerCase().includes(query) ||
+				.getFiles()
+				.filter((f) => {
+					if (!query.startsWith(".obsidian") && f.path.startsWith(".obsidian/")) {
+						return false;
+					}
+					return (
+						f.name.toLowerCase().includes(query) ||
 						f.path.toLowerCase().includes(query)
-				)
+					);
+				})
 				.slice(0, 8);
 
 			if (files.length === 0) {
@@ -410,7 +423,9 @@ class AntigravityChatView extends ItemView {
 				const item = mentionMenu.createDiv({
 					cls: `ag-mention-item${idx === 0 ? " is-selected" : ""}`,
 				});
-				item.createDiv({ cls: "ag-mention-title", text: file.basename });
+				const displayTitle =
+					file.extension === "md" ? file.basename : file.name;
+				item.createDiv({ cls: "ag-mention-title", text: displayTitle });
 				item.createDiv({ cls: "ag-mention-path", text: file.path });
 				item.onmousedown = (e) => {
 					e.preventDefault();
@@ -427,7 +442,7 @@ class AntigravityChatView extends ItemView {
 		const footer = composer.createDiv({ cls: "ag-composer-footer" });
 		const footerLeft = footer.createDiv({ cls: "ag-footer-left" });
 
-		// Chip nota attiva / selezione
+		// Chip file attivo (qualsiasi formato) / selezione
 		const chip = footerLeft.createEl("button", { cls: "ag-context-chip" });
 		chip.type = "button";
 		const chipIcon = chip.createSpan({ cls: "ag-chip-icon" });
@@ -444,7 +459,7 @@ class AntigravityChatView extends ItemView {
 
 		const modelRow = footerLeft.createDiv({ cls: "ag-model-row" });
 
-		// Selettore unico modello inizializzato subito dalla cache salvata (zero flash)
+		// Selettore unico modello
 		const modelSelect = modelRow.createEl("select", {
 			cls: "ag-select ag-select-subtle",
 		});
@@ -460,18 +475,18 @@ class AntigravityChatView extends ItemView {
 
 		this.registerEvent(
 			this.app.workspace.on("active-leaf-change", () => {
-				this.syncActiveMarkdownState();
+				this.syncActiveFileState();
 			})
 		);
 		this.registerEvent(
 			this.app.workspace.on("file-open", () => {
-				this.syncActiveMarkdownState();
+				this.syncActiveFileState();
 			})
 		);
 		this.registerDomEvent(document, "selectionchange", () => {
 			const mdView = this.app.workspace.getActiveViewOfType(MarkdownView);
 			if (mdView && mdView.file) {
-				this.lastMarkdownFile = mdView.file;
+				this.lastActiveFile = mdView.file;
 				this.lastSelectionText = mdView.editor.getSelection().trim();
 				this.updateContextChip();
 			}
@@ -539,20 +554,20 @@ class AntigravityChatView extends ItemView {
 		});
 	}
 
-	private syncActiveMarkdownState() {
+	private syncActiveFileState() {
 		const mdView = this.app.workspace.getActiveViewOfType(MarkdownView);
 		if (mdView && mdView.file) {
-			this.lastMarkdownFile = mdView.file;
+			this.lastActiveFile = mdView.file;
 			this.lastSelectionText = mdView.editor.getSelection().trim();
 		} else {
 			const activeFile = this.app.workspace.getActiveFile();
-			if (activeFile && activeFile.extension === "md") {
-				if (this.lastMarkdownFile?.path !== activeFile.path) {
+			if (activeFile) {
+				if (this.lastActiveFile?.path !== activeFile.path) {
 					this.lastSelectionText = "";
 				}
-				this.lastMarkdownFile = activeFile;
-			} else if (!activeFile) {
-				this.lastMarkdownFile = null;
+				this.lastActiveFile = activeFile;
+			} else {
+				this.lastActiveFile = null;
 				this.lastSelectionText = "";
 			}
 		}
@@ -623,22 +638,25 @@ class AntigravityChatView extends ItemView {
 
 	private updateContextChip() {
 		if (!this.contextChipEl || !this.chipTextEl) return;
-		const file = this.lastMarkdownFile;
+		const file = this.lastActiveFile;
 		const enabled = this.plugin.settings.includeActiveNote && Boolean(file);
 
 		this.contextChipEl.toggleClass("is-active", enabled);
 		if (!file) {
-			this.chipTextEl.setText("Nessuna nota");
-			this.contextChipEl.title = "Apri una nota per includerla nel contesto";
-		} else if (this.plugin.settings.includeActiveNote) {
-			const suffix = this.lastSelectionText ? " · sel" : "";
-			this.chipTextEl.setText(`${file.basename}${suffix}`);
-			this.contextChipEl.title = this.lastSelectionText
-				? `Nota + selezione inclusa: ${file.path}`
-				: `Nota inclusa: ${file.path}`;
+			this.chipTextEl.setText("Nessun file");
+			this.contextChipEl.title = "Apri un file per includerlo nel contesto";
 		} else {
-			this.chipTextEl.setText(`${file.basename} (off)`);
-			this.contextChipEl.title = "Clicca per includere la nota attiva";
+			const displayName = file.extension === "md" ? file.basename : file.name;
+			if (this.plugin.settings.includeActiveNote) {
+				const suffix = this.lastSelectionText ? " · sel" : "";
+				this.chipTextEl.setText(`${displayName}${suffix}`);
+				this.contextChipEl.title = this.lastSelectionText
+					? `File + selezione inclusa: ${file.path}`
+					: `File incluso: ${file.path}`;
+			} else {
+				this.chipTextEl.setText(`${displayName} (off)`);
+				this.contextChipEl.title = "Clicca per includere il file attivo";
+			}
 		}
 	}
 
@@ -651,18 +669,32 @@ class AntigravityChatView extends ItemView {
 		this.sessionComponent.unload();
 	}
 
-	private buildPromptWithContext(userPrompt: string, targetFile: TFile | null): string {
+	private buildPromptWithContext(
+		userPrompt: string,
+		targetFile: TFile | null,
+		mode: AgentMode
+	): string {
 		const parts: string[] = [];
 
+		if (mode !== "plan") {
+			parts.push(DIRECT_EDIT_INSTRUCTIONS);
+		}
+
 		if (this.plugin.settings.vaultSafetyGuard) {
-			parts.push(VAULT_SAFETY_RULES);
+			parts.push(OPTIONAL_VAULT_SAFETY_RULES);
 		}
 
 		if (this.plugin.settings.includeActiveNote && targetFile) {
-			parts.push(`Nota attiva in Obsidian: "${targetFile.path}".`);
+			if (targetFile.extension === "md") {
+				parts.push(`Nota attiva in Obsidian: "${targetFile.path}".`);
+			} else {
+				parts.push(
+					`File attivo in Obsidian (formato .${targetFile.extension}): "${targetFile.path}".`
+				);
+			}
 			if (this.lastSelectionText) {
 				parts.push(
-					`Testo selezionato dall'utente nella nota attiva:\n"""\n${this.lastSelectionText}\n"""`
+					`Testo selezionato dall'utente nel file attivo:\n"""\n${this.lastSelectionText}\n"""`
 				);
 			}
 		}
@@ -698,11 +730,11 @@ class AntigravityChatView extends ItemView {
 
 		const { spawn } = require("child_process");
 		const vaultPath = adapter.getBasePath();
-		const targetFile = this.lastMarkdownFile;
+		const targetFile = this.lastActiveFile;
 		const mode = this.plugin.settings.defaultMode;
 
 		let backupContent: string | null = null;
-		if (targetFile && mode !== "plan") {
+		if (targetFile && targetFile.extension === "md" && mode !== "plan") {
 			try {
 				backupContent = await this.app.vault.read(targetFile);
 			} catch {
@@ -710,7 +742,7 @@ class AntigravityChatView extends ItemView {
 			}
 		}
 
-		const fullPrompt = this.buildPromptWithContext(userPrompt, targetFile);
+		const fullPrompt = this.buildPromptWithContext(userPrompt, targetFile, mode);
 
 		const userBubble = messagesEl.createDiv({ cls: "ag-msg-user" });
 		userBubble.setText(userPrompt);
@@ -768,7 +800,7 @@ class AntigravityChatView extends ItemView {
 			if (this.activeProcess === child) {
 				this.isAborted = true;
 				child.kill();
-				new Notice("Timeout raggiunto (3 min): esecuzione interrotta.");
+				new Notice("Timeout raggiunto (10 min): esecuzione interrotta.");
 			}
 		}, PROCESS_TIMEOUT_MS);
 
@@ -812,7 +844,7 @@ class AntigravityChatView extends ItemView {
 							scrollToBottom(false);
 						}
 					} else if (stepType && stepType !== "user_input" && !streamedText) {
-						this.renderThinkingState(botBubble, `Analisi (${stepType})`);
+						this.renderThinkingState(botBubble, `Operazione (${stepType})`);
 					}
 				} else if (eventName === "result" && obj.result) {
 					const res = obj.result;
@@ -903,7 +935,7 @@ class AntigravityChatView extends ItemView {
 							};
 						}
 					} catch {
-						// Ignora se il file non è più leggibile
+						// Ignora se il file è stato rinominato o eliminato
 					}
 				}
 
@@ -976,9 +1008,9 @@ class AntigravitySettingTab extends PluginSettingTab {
 			.setName("Modalità predefinita")
 			.addDropdown((drop) =>
 				drop
+					.addOption("auto", "Auto (accesso completo e modifiche dirette)")
+					.addOption("accept-edits", "Edit (modifica file)")
 					.addOption("plan", "Plan (solo lettura)")
-					.addOption("accept-edits", "Edit (modifica note)")
-					.addOption("auto", "Auto")
 					.setValue(this.plugin.settings.defaultMode)
 					.onChange(async (value) => {
 						this.plugin.settings.defaultMode = value as AgentMode;
@@ -987,9 +1019,9 @@ class AntigravitySettingTab extends PluginSettingTab {
 			);
 
 		new Setting(containerEl)
-			.setName("Protezione integrità vault")
+			.setName("Limita operazioni su .obsidian/ e rinomina note")
 			.setDesc(
-				"Impedisce modifiche a .obsidian/ e rinomina/cancellazione di note per non rompere i wikilink."
+				"Disattivato di default per consentire operazioni complete su tutto il vault."
 			)
 			.addToggle((toggle) =>
 				toggle
