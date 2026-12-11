@@ -1047,7 +1047,8 @@ class AntigravityChatView extends ItemView {
 		});
 
 		// Incolla immagini dagli appunti (Cmd/Ctrl + V) salvandole come allegato nel vault
-		textarea.addEventListener("paste", async (e: ClipboardEvent) => {
+		textarea.addEventListener("paste", (e: ClipboardEvent) => {
+			void (async () => {
 			const items = e.clipboardData?.items;
 			if (!items) return;
 			for (let i = 0; i < items.length; i++) {
@@ -1060,15 +1061,10 @@ class AntigravityChatView extends ItemView {
 					const fileName = `gemini-paste-${Date.now()}.${ext}`;
 					const buffer = await blob.arrayBuffer();
 					let targetPath = fileName;
-					try {
-						targetPath =
-							await this.app.fileManager.getAvailablePathForAttachment(
-								fileName,
-								this.lastActiveFile?.path ?? ""
-							);
-					} catch {
-						targetPath = fileName;
-					}
+					targetPath = this.resolveAttachmentPath(
+						fileName,
+						this.lastActiveFile?.path ?? ""
+					);
 					const created = await this.app.vault.createBinary(targetPath, buffer);
 					const cursor = textarea.selectionStart ?? textarea.value.length;
 					const before = textarea.value.slice(0, cursor);
@@ -1083,6 +1079,7 @@ class AntigravityChatView extends ItemView {
 					break;
 				}
 			}
+			})().catch(() => {});
 		});
 
 		const footer = composer.createDiv({ cls: "ag-composer-footer" });
@@ -1420,7 +1417,7 @@ class AntigravityChatView extends ItemView {
 				if (ch.kind === "created") {
 					const createdFile = this.app.vault.getAbstractFileByPath(ch.path);
 					if (createdFile instanceof TFile) {
-						await this.app.vault.trash(createdFile, true);
+						await this.app.fileManager.trashFile(createdFile);
 						restoredCount++;
 					}
 				} else if (ch.kind === "modified") {
@@ -1897,6 +1894,25 @@ class AntigravityChatView extends ItemView {
 			}
 			scrollToBottom(false);
 		});
+	}
+
+	private resolveAttachmentPath(fileName: string, folderHint: string): string {
+		const base = folderHint && folderHint.includes("/")
+			? `${folderHint.slice(0, folderHint.lastIndexOf("/"))}/${fileName}`
+			: fileName;
+		if (!this.app.vault.getAbstractFileByPath(base)) {
+			return base;
+		}
+		const dotIdx = base.lastIndexOf(".");
+		const stem = dotIdx > 0 ? base.slice(0, dotIdx) : base;
+		const ext = dotIdx > 0 ? base.slice(dotIdx) : "";
+		for (let i = 1; i < 1000; i++) {
+			const candidate = `${stem} ${i}${ext}`;
+			if (!this.app.vault.getAbstractFileByPath(candidate)) {
+				return candidate;
+			}
+		}
+		return `${stem}-${Date.now()}${ext}`;
 	}
 
 	private resetButton(actionBtn: HTMLButtonElement) {
