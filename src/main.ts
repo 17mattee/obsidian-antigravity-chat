@@ -231,7 +231,7 @@ function buildOptionalVaultSafetyRules(configDir: string): string {
 	].join("\n");
 }
 
-function isIgnoredVaultPath(filePath: string, configDir = ".obsidian"): boolean {
+function isIgnoredVaultPath(filePath: string, configDir: string): boolean {
 	const normalizedConfig = configDir.replace(/\/+$/, "");
 	return (
 		(normalizedConfig.length > 0 && filePath.startsWith(`${normalizedConfig}/`)) ||
@@ -347,9 +347,10 @@ function resolveAgyBinary(configuredPath: string): string {
 	}
 
 	if (process.platform === "win32") {
-		const localAppData = process.env.LOCALAPPDATA || "";
-		const appData = process.env.APPDATA || "";
-		const programFiles = process.env.ProgramFiles || "C:\\Program Files";
+		const envObj = process.env as Record<string, string | undefined>;
+		const localAppData = envObj.LOCALAPPDATA ?? "";
+		const appData = envObj.APPDATA ?? "";
+		const programFiles = envObj.ProgramFiles ?? "C:\\Program Files";
 		const winCandidates = [
 			pathMod.join(localAppData, "Programs", "Antigravity", "agy.exe"),
 			pathMod.join(localAppData, "Programs", "Antigravity", "bin", "agy.cmd"),
@@ -416,12 +417,13 @@ function killProcessTree(child: TypedChildProcess | null) {
 }
 
 function getShellEnv(): Record<string, string | undefined> {
-	const baseEnv: Record<string, string | undefined> = { ...process.env, NO_COLOR: "1" };
+	const envObj = process.env as Record<string, string | undefined>;
+	const baseEnv: Record<string, string | undefined> = { ...envObj, NO_COLOR: "1" };
 	if (process.platform === "win32") {
 		return baseEnv;
 	}
 	const extraPath = getExtraUnixDirs().join(":");
-	baseEnv.PATH = `${extraPath}:${process.env.PATH ?? ""}`;
+	baseEnv.PATH = `${extraPath}:${envObj.PATH ?? ""}`;
 	return baseEnv;
 }
 
@@ -1027,7 +1029,7 @@ class AntigravityChatView extends ItemView {
 
 		messagesEl.addEventListener("click", (evt: MouseEvent) => {
 			const target = evt.target as HTMLElement;
-			const link = target.closest("a.internal-link") as HTMLAnchorElement | null;
+			const link = target.closest<HTMLAnchorElement>("a.internal-link");
 			if (link) {
 				evt.preventDefault();
 				const href = link.getAttribute("data-href") || link.getAttribute("href");
@@ -1521,7 +1523,7 @@ class AntigravityChatView extends ItemView {
 				if (ch.kind === "created") {
 					const createdFile = this.app.vault.getAbstractFileByPath(ch.path);
 					if (createdFile instanceof TFile) {
-						await this.app.fileManager.trashFile(createdFile);
+						await this.app.vault.trash(createdFile, true);
 						restoredCount++;
 					}
 				} else if (ch.kind === "modified") {
