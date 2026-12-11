@@ -812,6 +812,21 @@ class AntigravityChatView extends ItemView {
 
 		const renderHistoryMenu = () => {
 			historyMenu.empty();
+			const topBar = historyMenu.createDiv({ cls: "ag-history-topbar" });
+			topBar.createSpan({ cls: "ag-history-heading", text: "Cronologia" });
+			const clearAllBtn = topBar.createEl("button", {
+				cls: "ag-mini-btn ag-mini-btn-warn",
+				text: "Svuota tutto",
+			});
+			clearAllBtn.type = "button";
+			clearAllBtn.disabled = this.plugin.settings.sessions.length === 0;
+			clearAllBtn.onclick = async (e) => {
+				e.stopPropagation();
+				this.plugin.settings.sessions = [];
+				await this.resetConversation();
+				historyMenu.removeClass("is-open");
+				new Notice("Cronologia chat svuotata");
+			};
 			const sessions = this.plugin.settings.sessions;
 			if (sessions.length === 0) {
 				historyMenu.createDiv({
