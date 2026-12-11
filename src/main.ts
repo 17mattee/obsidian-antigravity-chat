@@ -16,13 +16,16 @@ import {
 	WorkspaceLeaf,
 	setIcon,
 } from "obsidian";
-import type { ChildProcess } from "child_process";
+import { execFile, spawn, type ChildProcess } from "child_process";
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
 
 const VIEW_TYPE_ANTIGRAVITY = "antigravity-chat-view";
 const PROCESS_TIMEOUT_MS = 600_000;
-const MAX_TEXT_SNAPSHOT_BYTES = 512 * 1024;
-const MAX_BINARY_SNAPSHOT_BYTES = 5 * 1024 * 1024;
-const MAX_TOTAL_BINARY_BYTES = 25 * 1024 * 1024;
+const MAX_TEXT_SNAPSHOT_BYTES = 384 * 1024;
+const MAX_BINARY_SNAPSHOT_BYTES = 4 * 1024 * 1024;
+const MAX_TOTAL_SNAPSHOT_BYTES = 16 * 1024 * 1024;
 const MAX_SAVED_SESSIONS = 20;
 const MAX_MESSAGES_PER_SESSION = 40;
 const MAX_STORED_MESSAGE_CHARS = 24_000;
@@ -130,24 +133,51 @@ const DEFAULT_SETTINGS: AntigravitySettings = {
 };
 
 const VAULT_OPERATION_INSTRUCTIONS = [
-	"Contesto operativo del vault Obsidian:",
-	"- Lavori direttamente nella root del vault Obsidian.",
-	"- Quando cerchi o elenchi file nel vault, ignora sempre le cartelle nascoste .obsidian/ e .git/ (salvo richiesta esplicita dell'utente) per mantenere rapide le operazioni.",
-	"- Quando l'utente chiede di creare, modificare, riorganizzare, rinominare, spostare, eliminare o convertire file (Markdown, Canvas, PDF, immagini, documenti Office, script, ecc.), esegui direttamente le modifiche sui file su disco tramite i tuoi tool (write_to_file, replace_file_content, multi_replace_file_content, run_command, ecc.).",
-	"- Non incollare in chat l'intero testo riscritto se lo hai già applicato ai file: rispondi in chat solo con un riepilogo conciso dei file creati/modificati e delle azioni eseguite.",
-	"- Per i file .canvas, mantieni rigorosamente valido il formato JSON Obsidian (oggetti nodes e edges con id univoci, type, x, y, width, height).",
-	"- Per file binari (PDF, immagini, DOCX, XLSX, ecc.), ispezionali con view_file oppure elaborali/generali via run_command (Python3 o utility di sistema) direttamente nel vault.",
-	"- Nelle note Markdown esistenti, preserva eventuale frontmatter YAML (---) e formule LaTeX ($...$, $$...$$) salvo diversa richiesta.",
+	"Obsidian vault operational rules:",
+	"- Always reply in the exact same language used by the user in their request.",
+	"- You operate directly in the root directory of the Obsidian vault.",
+	"- When searching or listing files, skip hidden/heavy directories (.obsidian/, .git/, .trash/, node_modules/) unless explicitly requested by the user.",
+	"- When asked to create, edit, reorganize, rename, move, delete, or convert files (Markdown, Canvas, PDF, images, Office documents, scripts), apply the changes directly on disk using your file/command tools.",
+	"- Do not paste the entire rewritten note in chat if you already wrote it to disk; provide a concise summary of the files created/modified and actions performed.",
+	"- For .canvas files, strictly preserve valid Obsidian JSON Canvas format (nodes and edges arrays with unique id, type, x, y, width, height).",
+	"- For binary files (PDF, images, DOCX, XLSX), inspect them with view_file or process/generate them via run_command (Python 3 or OS utilities) directly in the vault.",
+	"- In existing Markdown notes, preserve YAML frontmatter (---), wikilinks ([[...]]), Obsidian callouts (> [!note]), and LaTeX math ($...$, $$...$$) unless asked otherwise.",
 ].join("\n");
 
 const OPTIONAL_VAULT_SAFETY_RULES = [
-	"Restrizioni attive (configurate dall'utente):",
-	"- Non leggere, modificare o eliminare file nella cartella .obsidian/.",
-	"- Non rinominare né eliminare file .md esistenti.",
+	"Active user safety restrictions:",
+	"- Do not read, modify, or delete anything inside .obsidian/.",
+	"- Do not rename or delete existing .md notes.",
 ].join("\n");
+
+function isIgnoredVaultPath(filePath: string): boolean {
+	return (
+		filePath.startsWith(".obsidian/") ||
+		filePath.startsWith(".git/") ||
+		filePath.startsWith(".trash/") ||
+		filePath.startsWith("node_modules/") ||
+		filePath.includes("/node_modules/")
+	);
+}
 
 function stripAnsi(text: string): string {
 	return text.replace(/\x1B\[[0-9;]*[a-zA-Z]/g, "");
+}
+
+function formatStepLabel(stepType: string, toolName?: string): string {
+	if (toolName) {
+		return `Esecuzione (${toolName})`;
+	}
+	switch (stepType) {
+		case "tool":
+		case "tool_call":
+			return "Modifica/lettura file";
+		case "agent_thought":
+		case "thinking":
+			return "Ragionamento";
+		default:
+			return `Operazione (${stepType})`;
+	}
 }
 
 function formatModelLabel(id: string): string {
@@ -182,9 +212,6 @@ function formatRelativeDate(ts: number): string {
 }
 
 function getExtraUnixDirs(): string[] {
-	const path = require("path");
-	const os = require("os");
-	const fs = require("fs");
 	const home = os.homedir();
 	const dirs = [
 		"/opt/homebrew/bin",
@@ -211,10 +238,6 @@ function getExtraUnixDirs(): string[] {
 }
 
 function resolveAgyBinary(configuredPath: string): string {
-	const fs = require("fs");
-	const path = require("path");
-	const os = require("os");
-
 	if (configuredPath && configuredPath.trim()) {
 		return configuredPath.trim();
 	}
@@ -259,7 +282,6 @@ function spawnAgyProcess(
 	cwd: string,
 	env: NodeJS.ProcessEnv
 ): ChildProcess {
-	const { spawn } = require("child_process");
 	if (needsWindowsShell(binary)) {
 		const cmdLine = [escapeWinCmdArg(binary), ...args.map(escapeWinCmdArg)].join(" ");
 		return spawn(cmdLine, [], {
@@ -280,7 +302,6 @@ function killProcessTree(child: ChildProcess | null) {
 	if (!child) return;
 	try {
 		if (process.platform === "win32" && child.pid) {
-			const { execFile } = require("child_process");
 			execFile("taskkill", ["/pid", String(child.pid), "/T", "/F"], () => {});
 		} else {
 			child.kill("SIGTERM");
@@ -320,13 +341,13 @@ export default class AntigravityChatPlugin extends Plugin {
 
 		this.addCommand({
 			id: "open-antigravity-chat",
-			name: "Apri chat Gemini",
+			name: "Open Gemini chat",
 			callback: () => this.activateView(),
 		});
 
 		this.addCommand({
 			id: "new-antigravity-chat",
-			name: "Nuova sessione chat Gemini",
+			name: "New Gemini chat session",
 			callback: async () => {
 				const view = await this.activateView();
 				if (view) {
@@ -337,7 +358,7 @@ export default class AntigravityChatPlugin extends Plugin {
 
 		this.addCommand({
 			id: "ask-gemini-selection",
-			name: "Chiedi a Gemini sulla selezione corrente",
+			name: "Ask Gemini about current selection",
 			callback: async () => {
 				const mdView = this.app.workspace.getActiveViewOfType(MarkdownView);
 				const selection = mdView ? mdView.editor.getSelection().trim() : "";
@@ -354,7 +375,7 @@ export default class AntigravityChatPlugin extends Plugin {
 		this.registerEvent(
 			this.app.workspace.on(
 				"editor-menu",
-				(menu: Menu, editor: Editor, view: MarkdownView | MarkdownFileInfo) => {
+				(menu: Menu, editor: Editor, _view: MarkdownView | MarkdownFileInfo) => {
 					const selection = editor.getSelection().trim();
 					if (!selection) return;
 
@@ -448,18 +469,20 @@ export default class AntigravityChatPlugin extends Plugin {
 					: DEFAULT_SETTINGS.vaultSafetyGuard,
 			cachedModels: Array.isArray(raw.cachedModels)
 				? raw.cachedModels.filter(
-						(m: any) =>
-							m && typeof m.id === "string" && typeof m.label === "string"
+						(m: unknown) =>
+							Boolean(m) &&
+							typeof (m as ModelOption).id === "string" &&
+							typeof (m as ModelOption).label === "string"
 					)
 				: [],
 			sessions: Array.isArray(raw.sessions)
 				? raw.sessions
 						.filter(
-							(s: any) =>
-								s &&
-								typeof s.id === "string" &&
-								typeof s.title === "string" &&
-								Array.isArray(s.messages)
+							(s: unknown) =>
+								Boolean(s) &&
+								typeof (s as ChatSessionRecord).id === "string" &&
+								typeof (s as ChatSessionRecord).title === "string" &&
+								Array.isArray((s as ChatSessionRecord).messages)
 						)
 						.slice(0, MAX_SAVED_SESSIONS)
 				: [],
@@ -943,7 +966,7 @@ class AntigravityChatView extends ItemView {
 			const files = this.app.vault
 				.getFiles()
 				.filter((f) => {
-					if (!query.startsWith(".obsidian") && f.path.startsWith(".obsidian/")) {
+					if (!query.startsWith(".obsidian") && isIgnoredVaultPath(f.path)) {
 						return false;
 					}
 					return (
@@ -1187,7 +1210,6 @@ class AntigravityChatView extends ItemView {
 	}
 
 	private loadAvailableModels() {
-		const { execFile } = require("child_process");
 		const binary = resolveAgyBinary(this.plugin.settings.binaryPath);
 
 		execFile(
@@ -1269,29 +1291,33 @@ class AntigravityChatView extends ItemView {
 	private async captureVaultSnapshot(): Promise<SnapshotDict> {
 		const map: SnapshotDict = {};
 		const files = this.app.vault.getFiles();
-		let totalBinaryBytes = 0;
+		let totalBytes = 0;
 
 		for (const file of files) {
-			if (file.path.startsWith(".obsidian/") || file.path.startsWith(".git/")) {
-				continue;
-			}
+			if (isIgnoredVaultPath(file.path)) continue;
+
 			const ext = file.extension.toLowerCase();
 			let textContent: string | null = null;
 			let binaryContent: ArrayBuffer | null = null;
 
-			if (TEXT_EXTENSIONS.has(ext) && file.stat.size <= MAX_TEXT_SNAPSHOT_BYTES) {
+			if (
+				TEXT_EXTENSIONS.has(ext) &&
+				file.stat.size <= MAX_TEXT_SNAPSHOT_BYTES &&
+				totalBytes + file.stat.size <= MAX_TOTAL_SNAPSHOT_BYTES
+			) {
 				try {
 					textContent = await this.app.vault.cachedRead(file);
+					totalBytes += file.stat.size;
 				} catch {
 					textContent = null;
 				}
 			} else if (
 				file.stat.size <= MAX_BINARY_SNAPSHOT_BYTES &&
-				totalBinaryBytes + file.stat.size <= MAX_TOTAL_BINARY_BYTES
+				totalBytes + file.stat.size <= MAX_TOTAL_SNAPSHOT_BYTES
 			) {
 				try {
 					binaryContent = await this.app.vault.readBinary(file);
-					totalBinaryBytes += file.stat.size;
+					totalBytes += file.stat.size;
 				} catch {
 					binaryContent = null;
 				}
@@ -1312,9 +1338,7 @@ class AntigravityChatView extends ItemView {
 		const changes: VaultChangeEntry[] = [];
 		const afterFiles = this.app.vault
 			.getFiles()
-			.filter(
-				(f) => !f.path.startsWith(".obsidian/") && !f.path.startsWith(".git/")
-			);
+			.filter((f) => !isIgnoredVaultPath(f.path));
 		const afterPaths = new Set<string>();
 
 		for (const file of afterFiles) {
@@ -1393,6 +1417,10 @@ class AntigravityChatView extends ItemView {
 				}
 			} catch {
 				// Continua con gli altri file
+			} finally {
+				// Rilascia i riferimenti in RAM dopo il ripristino
+				ch.previousText = null;
+				ch.previousBinary = null;
 			}
 		}
 		return restoredCount;
@@ -1409,7 +1437,7 @@ class AntigravityChatView extends ItemView {
 			parts.push(VAULT_OPERATION_INSTRUCTIONS);
 		} else {
 			parts.push(
-				"Modalità Plan (sola lettura): analizza il vault escludendo .obsidian/ e .git/, senza modificare file."
+				"Read-only Plan mode: always reply in the same language as the user, inspect the vault excluding .obsidian/, .git/, .trash/, and node_modules/, and do not modify any files."
 			);
 		}
 
@@ -1419,20 +1447,20 @@ class AntigravityChatView extends ItemView {
 
 		if (this.plugin.settings.includeActiveNote && targetFile) {
 			if (targetFile.extension === "md") {
-				parts.push(`Nota attiva in Obsidian: "${targetFile.path}".`);
+				parts.push(`Active Obsidian note: "${targetFile.path}".`);
 			} else {
 				parts.push(
-					`File attivo in Obsidian (formato .${targetFile.extension}): "${targetFile.path}".`
+					`Active Obsidian file (.${targetFile.extension}): "${targetFile.path}".`
 				);
 			}
 			if (this.lastSelectionText) {
 				parts.push(
-					`Testo selezionato dall'utente nel file attivo:\n"""\n${this.lastSelectionText}\n"""`
+					`User selected text in the active file:\n"""\n${this.lastSelectionText}\n"""`
 				);
 			}
 		}
 
-		parts.push(`Richiesta utente: ${userPrompt}`);
+		parts.push(`User request: ${userPrompt}`);
 		return parts.join("\n\n");
 	}
 
@@ -1472,7 +1500,7 @@ class AntigravityChatView extends ItemView {
 			await this.flushOpenEditors();
 		}
 
-		const beforeSnapshot =
+		let beforeSnapshot: SnapshotDict | null =
 			mode !== "plan" ? await this.captureVaultSnapshot() : null;
 
 		const fullPrompt = this.buildPromptWithContext(userPrompt, targetFile, mode);
@@ -1512,10 +1540,13 @@ class AntigravityChatView extends ItemView {
 			fullPrompt,
 			"--mode",
 			mode,
-			"--dangerously-skip-permissions",
 			"--output-format",
 			"stream-json",
 		];
+
+		if (mode === "auto") {
+			args.push("--dangerously-skip-permissions");
+		}
 
 		if (this.plugin.settings.selectedModel) {
 			args.push("--model", this.plugin.settings.selectedModel);
@@ -1537,8 +1568,10 @@ class AntigravityChatView extends ItemView {
 		let child: ChildProcess;
 		try {
 			child = spawnAgyProcess(binary, args, vaultPath, getShellEnv());
-		} catch (err: any) {
-			const msg = `Impossibile avviare Antigravity CLI: ${err.message}`;
+		} catch (err: unknown) {
+			beforeSnapshot = null;
+			const errMsg = err instanceof Error ? err.message : String(err);
+			const msg = `Impossibile avviare Antigravity CLI: ${errMsg}`;
 			botBubble.empty();
 			botBubble.addClass("ag-msg-error");
 			botBubble.setText(msg);
@@ -1588,6 +1621,8 @@ class AntigravityChatView extends ItemView {
 				if (eventName === "step_update" && obj.step_update) {
 					const step = obj.step_update;
 					const stepType = String(step.step_type || "");
+					const toolName =
+						typeof step.tool_name === "string" ? step.tool_name : undefined;
 					const stepIndex =
 						typeof step.step_index === "number" ? step.step_index : null;
 
@@ -1616,10 +1651,11 @@ class AntigravityChatView extends ItemView {
 							scrollToBottom(false);
 						}
 					} else if (stepType && stepType !== "user_input") {
+						const friendlyLabel = formatStepLabel(stepType, toolName);
 						if (!streamPreviewEl) {
-							this.renderThinkingState(botBubble, `Operazione (${stepType})`);
+							this.renderThinkingState(botBubble, friendlyLabel);
 						} else {
-							setLiveStep(`In corso: ${stepType}...`);
+							setLiveStep(`${friendlyLabel}...`);
 						}
 					}
 				} else if (eventName === "result" && obj.result) {
@@ -1654,6 +1690,7 @@ class AntigravityChatView extends ItemView {
 
 		child.on("error", async () => {
 			window.clearTimeout(killTimer);
+			beforeSnapshot = null;
 			if (currentTurn !== this.turnCounter) return;
 			clearLiveStep();
 			const msg = `CLI non trovata (${binary}): verifica nelle impostazioni che Antigravity CLI sia installata.`;
@@ -1666,7 +1703,10 @@ class AntigravityChatView extends ItemView {
 
 		child.on("close", async (code: number | null) => {
 			window.clearTimeout(killTimer);
-			if (currentTurn !== this.turnCounter) return;
+			if (currentTurn !== this.turnCounter) {
+				beforeSnapshot = null;
+				return;
+			}
 
 			if (lineBuffer.trim()) {
 				handleNdjsonLine(lineBuffer);
@@ -1675,6 +1715,7 @@ class AntigravityChatView extends ItemView {
 			this.resetButton(actionBtn);
 
 			if (this.isAborted) {
+				beforeSnapshot = null;
 				const statusMsg = "Generazione interrotta.";
 				botBubble.empty();
 				botBubble.addClass("ag-msg-status");
@@ -1707,9 +1748,12 @@ class AntigravityChatView extends ItemView {
 				const changes = beforeSnapshot
 					? this.computeVaultChanges(beforeSnapshot)
 					: [];
+				// Rilascia subito lo snapshot completo del vault mantenendo solo i delta
+				beforeSnapshot = null;
 
+				let changesBox: HTMLDivElement | null = null;
 				if (changes.length > 0) {
-					const changesBox = botWrap.createDiv({ cls: "ag-changes-box" });
+					changesBox = botWrap.createDiv({ cls: "ag-changes-box" });
 					for (const ch of changes) {
 						const pill = changesBox.createEl("button", {
 							cls: `ag-file-pill${ch.kind === "deleted" ? " is-deleted" : ""}`,
@@ -1771,6 +1815,9 @@ class AntigravityChatView extends ItemView {
 						const count = await this.rollbackVaultChanges(restorableChanges);
 						rLabel.setText(`Ripristinati (${count})`);
 						restoreBtn.disabled = true;
+						if (changesBox) {
+							changesBox.style.opacity = "0.55";
+						}
 						new Notice(`Ripristinati ${count} file nel vault`);
 					};
 				}
@@ -1801,6 +1848,7 @@ class AntigravityChatView extends ItemView {
 					changes: changes.map((c) => ({ path: c.path, kind: c.kind })),
 				});
 			} else {
+				beforeSnapshot = null;
 				const errDetail =
 					errorText ||
 					stderrBuf.trim() ||
@@ -1893,8 +1941,6 @@ class AntigravitySettingTab extends PluginSettingTab {
 					.setButtonText("Verifica CLI")
 					.setCta()
 					.onClick(() => {
-						const { execFile } = require("child_process");
-						const fs = require("fs");
 						const binary = resolveAgyBinary(this.plugin.settings.binaryPath);
 						const shell = needsWindowsShell(binary);
 						const env = getShellEnv();
