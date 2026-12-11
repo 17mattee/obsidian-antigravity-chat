@@ -1,0 +1,9 @@
+{
+  "id": "antigravity-gemini-chat",
+  "name": "Antigravity Gemini Chat",
+  "version": "0.1.0",
+  "minAppVersion": "1.5.0",
+  "description": "Chat Gemini integrata con il vault tramite Antigravity CLI.",
+  "author": "Matteo",
+  "isDesktopOnly": true
+}
