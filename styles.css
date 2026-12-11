@@ -96,8 +96,9 @@
   border-color: transparent;
   color: var(--text-muted);
   padding: 0 18px 0 6px;
-  max-width: 135px;
+  max-width: 165px;
   text-overflow: ellipsis;
+  box-shadow: none !important;
 }
 
 .ag-select-subtle:hover {
@@ -584,6 +585,6 @@
   }
 
   .ag-select-subtle {
-    max-width: 112px;
+    max-width: 150px;
   }
 }

@@ -19,7 +19,7 @@ const VIEW_TYPE_ANTIGRAVITY = "antigravity-chat-view";
 const PROCESS_TIMEOUT_MS = 180_000;
 
 type AgentMode = "plan" | "accept-edits" | "auto";
-type EffortLevel = "low" | "medium" | "high" | "xhigh";
+type EffortLevel = "" | "low" | "medium" | "high" | "xhigh";
 
 interface ModelOption {
 	id: string;
@@ -44,7 +44,7 @@ const DEFAULT_SETTINGS: AntigravitySettings = {
 	binaryPath: "",
 	defaultMode: "plan",
 	selectedModel: "",
-	effortLevel: "low",
+	effortLevel: "" as EffortLevel,
 	includeActiveNote: true,
 	vaultSafetyGuard: true,
 };
@@ -428,26 +428,6 @@ class AntigravityChatView extends ItemView {
 			await this.plugin.saveSettings();
 		};
 
-		// Selettore effort
-		const effortSelect = modelRow.createEl("select", {
-			cls: "ag-select ag-select-subtle",
-		});
-		effortSelect.title = "Velocità / ragionamento";
-		const efforts: Array<{ value: EffortLevel; label: string }> = [
-			{ value: "low", label: "Fast" },
-			{ value: "medium", label: "Med" },
-			{ value: "high", label: "High" },
-			{ value: "xhigh", label: "Max" },
-		];
-		for (const ef of efforts) {
-			const opt = effortSelect.createEl("option", { value: ef.value, text: ef.label });
-			if (ef.value === this.plugin.settings.effortLevel) opt.selected = true;
-		}
-		effortSelect.onchange = async () => {
-			this.plugin.settings.effortLevel = effortSelect.value as EffortLevel;
-			await this.plugin.saveSettings();
-		};
-
 		this.registerEvent(
 			this.app.workspace.on("active-leaf-change", () => {
 				this.syncActiveMarkdownState();
@@ -706,12 +686,14 @@ class AntigravityChatView extends ItemView {
 			fullPrompt,
 			"--mode",
 			mode,
-			"--effort",
-			this.plugin.settings.effortLevel,
 			"--dangerously-skip-permissions",
 			"--output-format",
 			"stream-json",
 		];
+
+		if (this.plugin.settings.effortLevel) {
+			args.push("--effort", this.plugin.settings.effortLevel);
+		}
 
 		if (this.plugin.settings.selectedModel) {
 			args.push("--model", this.plugin.settings.selectedModel);
@@ -971,6 +953,7 @@ class AntigravitySettingTab extends PluginSettingTab {
 			.setDesc("Fast (low) riduce i tempi di risposta per domande rapide.")
 			.addDropdown((drop) =>
 				drop
+					.addOption("", "Automatico (dal modello)")
 					.addOption("low", "Fast (low)")
 					.addOption("medium", "Medium")
 					.addOption("high", "High")
