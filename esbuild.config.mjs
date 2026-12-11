@@ -1,35 +1,60 @@
-import path from "path";
 import esbuild from "esbuild";
 import process from "process";
-import builtins from "builtin-modules";
-import fs from "fs";
-import os from "os";
 
 const prod = process.argv[2] === "production";
-const vaultPluginDir = path.join(
-  os.homedir(),
-  "Documents/Universita/Appunti_Obsidian/.obsidian/plugins/antigravity-gemini-chat"
-);
 
-fs.mkdirSync(vaultPluginDir, { recursive: true });
-fs.copyFileSync("manifest.json", path.join(vaultPluginDir, "manifest.json"));
-fs.copyFileSync("styles.css", path.join(vaultPluginDir, "styles.css"));
+const nodeBuiltins = [
+	"assert",
+	"buffer",
+	"child_process",
+	"crypto",
+	"events",
+	"fs",
+	"http",
+	"https",
+	"net",
+	"os",
+	"path",
+	"process",
+	"stream",
+	"tls",
+	"url",
+	"util",
+	"zlib",
+];
 
 const context = await esbuild.context({
-  entryPoints: ["src/main.ts"],
-  bundle: true,
-  external: ["obsidian", "electron", ...builtins],
-  format: "cjs",
-  target: "es2020",
-  logLevel: "info",
-  sourcemap: prod ? false : "inline",
-  treeShaking: true,
-  outfile: process.env.BUILD_OUT_DIR ? path.join(process.env.BUILD_OUT_DIR, "main.js") : path.join(vaultPluginDir, "main.js"),
+	entryPoints: ["src/main.ts"],
+	bundle: true,
+	external: [
+		"obsidian",
+		"electron",
+		"@codemirror/autocomplete",
+		"@codemirror/collab",
+		"@codemirror/commands",
+		"@codemirror/language",
+		"@codemirror/lint",
+		"@codemirror/search",
+		"@codemirror/state",
+		"@codemirror/view",
+		"@lezer/common",
+		"@lezer/highlight",
+		"@lezer/lr",
+		...nodeBuiltins,
+		...nodeBuiltins.map((m) => `node:${m}`),
+	],
+	format: "cjs",
+	target: "es2020",
+	logLevel: "info",
+	sourcemap: prod ? false : "inline",
+	treeShaking: true,
+	outfile: "main.js",
+	platform: "node",
 });
 
 if (prod) {
-  await context.rebuild();
-  process.exit(0);
+	await context.rebuild();
+	process.exit(0);
 } else {
-  await context.watch();
+	await context.watch();
 }

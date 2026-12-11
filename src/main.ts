@@ -16,10 +16,64 @@ import {
 	WorkspaceLeaf,
 	setIcon,
 } from "obsidian";
-import { execFile, spawn, type ChildProcess } from "child_process";
-import * as fs from "fs";
-import * as os from "os";
-import * as path from "path";
+import * as childProcessRaw from "child_process";
+import * as fsRaw from "fs";
+import * as osRaw from "os";
+import * as pathRaw from "path";
+
+interface ReadableStreamLike {
+	on(event: "data", listener: (chunk: { toString(encoding?: string): string }) => void): this;
+}
+
+interface TypedChildProcess {
+	pid?: number;
+	stdout: ReadableStreamLike | null;
+	stderr: ReadableStreamLike | null;
+	kill(signal?: string): boolean;
+	on(event: "error", listener: (err: Error) => void): this;
+	on(event: "close", listener: (code: number | null) => void): this;
+}
+
+interface SpawnOptionsLike {
+	cwd?: string;
+	env?: Record<string, string | undefined>;
+	stdio?: Array<"ignore" | "pipe">;
+	shell?: boolean;
+}
+
+interface ExecFileOptionsLike {
+	env?: Record<string, string | undefined>;
+	timeout?: number;
+	shell?: boolean;
+}
+
+interface ChildProcessModuleLike {
+	spawn(command: string, args: string[], options: SpawnOptionsLike): TypedChildProcess;
+	execFile(
+		file: string,
+		args: string[],
+		optionsOrCb: ExecFileOptionsLike | ((err: Error | null, stdout: string, stderr: string) => void),
+		cb?: (err: Error | null, stdout: string, stderr: string) => void
+	): void;
+}
+
+interface FsModuleLike {
+	existsSync(p: string): boolean;
+	readdirSync(p: string): string[];
+}
+
+interface OsModuleLike {
+	homedir(): string;
+}
+
+interface PathModuleLike {
+	join(...paths: string[]): string;
+}
+
+const cpMod = childProcessRaw as unknown as ChildProcessModuleLike;
+const fsMod = fsRaw as unknown as FsModuleLike;
+const osMod = osRaw as unknown as OsModuleLike;
+const pathMod = pathRaw as unknown as PathModuleLike;
 
 const VIEW_TYPE_ANTIGRAVITY = "antigravity-chat-view";
 const PROCESS_TIMEOUT_MS = 600_000;
@@ -79,6 +133,29 @@ interface ChatSessionRecord {
 	messages: ChatMessageRecord[];
 }
 
+interface StreamJsonStepUpdate {
+	conversation_id?: unknown;
+	step_type?: unknown;
+	tool_name?: unknown;
+	step_index?: unknown;
+	text_delta?: unknown;
+}
+
+interface StreamJsonResult {
+	conversation_id?: unknown;
+	response?: unknown;
+	status?: unknown;
+	error?: unknown;
+}
+
+interface StreamJsonPayload {
+	conversation_id?: unknown;
+	error?: unknown;
+	event?: unknown;
+	step_update?: StreamJsonStepUpdate;
+	result?: StreamJsonResult;
+}
+
 const DEFAULT_MODEL_OPTION: ModelOption = {
 	id: "",
 	label: "Default",
@@ -132,27 +209,32 @@ const DEFAULT_SETTINGS: AntigravitySettings = {
 	activeSessionId: "",
 };
 
-const VAULT_OPERATION_INSTRUCTIONS = [
-	"Obsidian vault operational rules:",
-	"- Always reply in the exact same language used by the user in their request.",
-	"- You operate directly in the root directory of the Obsidian vault.",
-	"- When searching or listing files, skip hidden/heavy directories (.obsidian/, .git/, .trash/, node_modules/) unless explicitly requested by the user.",
-	"- When asked to create, edit, reorganize, rename, move, delete, or convert files (Markdown, Canvas, PDF, images, Office documents, scripts), apply the changes directly on disk using your file/command tools.",
-	"- Do not paste the entire rewritten note in chat if you already wrote it to disk; provide a concise summary of the files created/modified and actions performed.",
-	"- For .canvas files, strictly preserve valid Obsidian JSON Canvas format (nodes and edges arrays with unique id, type, x, y, width, height).",
-	"- For binary files (PDF, images, DOCX, XLSX), inspect them with view_file or process/generate them via run_command (Python 3 or OS utilities) directly in the vault.",
-	"- In existing Markdown notes, preserve YAML frontmatter (---), wikilinks ([[...]]), Obsidian callouts (> [!note]), and LaTeX math ($...$, $$...$$) unless asked otherwise.",
-].join("\n");
+function buildVaultOperationInstructions(configDir: string): string {
+	return [
+		"Obsidian vault operational rules:",
+		"- Always reply in the exact same language used by the user in their request.",
+		"- You operate directly in the root directory of the Obsidian vault.",
+		`- When searching or listing files, skip hidden/heavy directories (${configDir}/, .git/, .trash/, node_modules/) unless explicitly requested by the user.`,
+		"- When asked to create, edit, reorganize, rename, move, delete, or convert files (Markdown, Canvas, PDF, images, Office documents, scripts), apply the changes directly on disk using your file/command tools.",
+		"- Do not paste the entire rewritten note in chat if you already wrote it to disk; provide a concise summary of the files created/modified and actions performed.",
+		"- For .canvas files, strictly preserve valid Obsidian JSON Canvas format (nodes and edges arrays with unique id, type, x, y, width, height).",
+		"- For binary files (PDF, images, DOCX, XLSX), inspect them with view_file or process/generate them via run_command (Python 3 or OS utilities) directly in the vault.",
+		"- In existing Markdown notes, preserve YAML frontmatter (---), wikilinks ([[...]]), Obsidian callouts (> [!note]), and LaTeX math ($...$, $$...$$) unless asked otherwise.",
+	].join("\n");
+}
 
-const OPTIONAL_VAULT_SAFETY_RULES = [
-	"Active user safety restrictions:",
-	"- Do not read, modify, or delete anything inside .obsidian/.",
-	"- Do not rename or delete existing .md notes.",
-].join("\n");
+function buildOptionalVaultSafetyRules(configDir: string): string {
+	return [
+		"Active user safety restrictions:",
+		`- Do not read, modify, or delete anything inside ${configDir}/.`,
+		"- Do not rename or delete existing .md notes.",
+	].join("\n");
+}
 
-function isIgnoredVaultPath(filePath: string): boolean {
+function isIgnoredVaultPath(filePath: string, configDir = ".obsidian"): boolean {
+	const normalizedConfig = configDir.replace(/\/+$/, "");
 	return (
-		filePath.startsWith(".obsidian/") ||
+		(normalizedConfig.length > 0 && filePath.startsWith(`${normalizedConfig}/`)) ||
 		filePath.startsWith(".git/") ||
 		filePath.startsWith(".trash/") ||
 		filePath.startsWith("node_modules/") ||
@@ -175,13 +257,15 @@ function applyElementStyle(
 		}
 		withCssProps.setCssProps(cssVarProps);
 	}
+	const styleMap = el.style as unknown as Record<string, string>;
 	for (const [k, v] of Object.entries(props)) {
-		(el.style as unknown as Record<string, string>)[k] = v;
+		styleMap[k] = v;
 	}
 }
 
 function stripAnsi(text: string): string {
-	return text.replace(new RegExp(`${String.fromCharCode(0x1b)}\\[[0-9;]*[a-zA-Z]`, "g"), "");
+	const ansiRegex = new RegExp(`${String.fromCharCode(0x1b)}\\[[0-9;]*[a-zA-Z]`, "g");
+	return text.replace(ansiRegex, "");
 }
 
 function formatStepLabel(stepType: string, toolName?: string): string {
@@ -232,23 +316,23 @@ function formatRelativeDate(ts: number): string {
 }
 
 function getExtraUnixDirs(): string[] {
-	const home = os.homedir();
+	const home = osMod.homedir();
 	const dirs = [
 		"/opt/homebrew/bin",
 		"/usr/local/bin",
 		"/home/linuxbrew/.linuxbrew/bin",
 		"/snap/bin",
-		path.join(home, ".local", "bin"),
-		path.join(home, ".npm-global", "bin"),
-		path.join(home, ".volta", "bin"),
+		pathMod.join(home, ".local", "bin"),
+		pathMod.join(home, ".npm-global", "bin"),
+		pathMod.join(home, ".volta", "bin"),
 	];
 
-	const nvmVersionsDir = path.join(home, ".nvm", "versions", "node");
+	const nvmVersionsDir = pathMod.join(home, ".nvm", "versions", "node");
 	try {
-		if (fs.existsSync(nvmVersionsDir)) {
-			const versions = fs.readdirSync(nvmVersionsDir).sort().reverse();
+		if (fsMod.existsSync(nvmVersionsDir)) {
+			const versions = fsMod.readdirSync(nvmVersionsDir).sort().reverse();
 			for (const v of versions) {
-				dirs.push(path.join(nvmVersionsDir, v, "bin"));
+				dirs.push(pathMod.join(nvmVersionsDir, v, "bin"));
 			}
 		}
 	} catch {
@@ -267,21 +351,21 @@ function resolveAgyBinary(configuredPath: string): string {
 		const appData = process.env.APPDATA || "";
 		const programFiles = process.env.ProgramFiles || "C:\\Program Files";
 		const winCandidates = [
-			path.join(localAppData, "Programs", "Antigravity", "agy.exe"),
-			path.join(localAppData, "Programs", "Antigravity", "bin", "agy.cmd"),
-			path.join(programFiles, "Antigravity", "agy.exe"),
-			path.join(appData, "npm", "agy.cmd"),
-			path.join(os.homedir(), ".local", "bin", "agy.exe"),
+			pathMod.join(localAppData, "Programs", "Antigravity", "agy.exe"),
+			pathMod.join(localAppData, "Programs", "Antigravity", "bin", "agy.cmd"),
+			pathMod.join(programFiles, "Antigravity", "agy.exe"),
+			pathMod.join(appData, "npm", "agy.cmd"),
+			pathMod.join(osMod.homedir(), ".local", "bin", "agy.exe"),
 		];
 		for (const candidate of winCandidates) {
-			if (candidate && fs.existsSync(candidate)) return candidate;
+			if (candidate && fsMod.existsSync(candidate)) return candidate;
 		}
 		return "agy.exe";
 	}
 
 	for (const dir of getExtraUnixDirs()) {
-		const candidate = path.join(dir, "agy");
-		if (fs.existsSync(candidate)) return candidate;
+		const candidate = pathMod.join(dir, "agy");
+		if (fsMod.existsSync(candidate)) return candidate;
 	}
 
 	return "agy";
@@ -300,29 +384,29 @@ function spawnAgyProcess(
 	binary: string,
 	args: string[],
 	cwd: string,
-	env: NodeJS.ProcessEnv
-): ChildProcess {
+	env: Record<string, string | undefined>
+): TypedChildProcess {
 	if (needsWindowsShell(binary)) {
 		const cmdLine = [escapeWinCmdArg(binary), ...args.map(escapeWinCmdArg)].join(" ");
-		return spawn(cmdLine, [], {
+		return cpMod.spawn(cmdLine, [], {
 			cwd,
 			env,
 			stdio: ["ignore", "pipe", "pipe"],
 			shell: true,
 		});
 	}
-	return spawn(binary, args, {
+	return cpMod.spawn(binary, args, {
 		cwd,
 		env,
 		stdio: ["ignore", "pipe", "pipe"],
 	});
 }
 
-function killProcessTree(child: ChildProcess | null) {
+function killProcessTree(child: TypedChildProcess | null) {
 	if (!child) return;
 	try {
 		if (process.platform === "win32" && child.pid) {
-			execFile("taskkill", ["/pid", String(child.pid), "/T", "/F"], () => {});
+			cpMod.execFile("taskkill", ["/pid", String(child.pid), "/T", "/F"], () => {});
 		} else {
 			child.kill("SIGTERM");
 		}
@@ -331,16 +415,14 @@ function killProcessTree(child: ChildProcess | null) {
 	}
 }
 
-function getShellEnv(): NodeJS.ProcessEnv {
+function getShellEnv(): Record<string, string | undefined> {
+	const baseEnv: Record<string, string | undefined> = { ...process.env, NO_COLOR: "1" };
 	if (process.platform === "win32") {
-		return { ...process.env, NO_COLOR: "1" };
+		return baseEnv;
 	}
 	const extraPath = getExtraUnixDirs().join(":");
-	return {
-		...process.env,
-		NO_COLOR: "1",
-		PATH: `${extraPath}:${process.env.PATH ?? ""}`,
-	};
+	baseEnv.PATH = `${extraPath}:${process.env.PATH ?? ""}`;
+	return baseEnv;
 }
 
 export default class AntigravityChatPlugin extends Plugin {
@@ -362,7 +444,9 @@ export default class AntigravityChatPlugin extends Plugin {
 		this.addCommand({
 			id: "open-antigravity-chat",
 			name: "Open Gemini chat",
-			callback: () => this.activateView(),
+			callback: () => {
+				void this.activateView();
+			},
 		});
 
 		this.addCommand({
@@ -463,42 +547,43 @@ export default class AntigravityChatPlugin extends Plugin {
 	}
 
 	async loadSettings() {
-		const raw = (await this.loadData()) || {};
+		const raw = (await this.loadData()) as Record<string, unknown> | null;
+		const data = raw ?? {};
 		this.settings = {
 			binaryPath:
-				typeof raw.binaryPath === "string"
-					? raw.binaryPath
+				typeof data.binaryPath === "string"
+					? data.binaryPath
 					: DEFAULT_SETTINGS.binaryPath,
 			defaultMode:
-				raw.defaultMode === "plan" ||
-				raw.defaultMode === "accept-edits" ||
-				raw.defaultMode === "auto"
-					? raw.defaultMode
+				data.defaultMode === "plan" ||
+				data.defaultMode === "accept-edits" ||
+				data.defaultMode === "auto"
+					? data.defaultMode
 					: DEFAULT_SETTINGS.defaultMode,
 			selectedModel:
-				typeof raw.selectedModel === "string"
-					? raw.selectedModel
+				typeof data.selectedModel === "string"
+					? data.selectedModel
 					: DEFAULT_SETTINGS.selectedModel,
 			includeActiveNote:
-				typeof raw.includeActiveNote === "boolean"
-					? raw.includeActiveNote
+				typeof data.includeActiveNote === "boolean"
+					? data.includeActiveNote
 					: DEFAULT_SETTINGS.includeActiveNote,
 			vaultSafetyGuard:
-				typeof raw.vaultSafetyGuard === "boolean"
-					? raw.vaultSafetyGuard
+				typeof data.vaultSafetyGuard === "boolean"
+					? data.vaultSafetyGuard
 					: DEFAULT_SETTINGS.vaultSafetyGuard,
-			cachedModels: Array.isArray(raw.cachedModels)
-				? raw.cachedModels.filter(
-						(m: unknown) =>
+			cachedModels: Array.isArray(data.cachedModels)
+				? data.cachedModels.filter(
+						(m: unknown): m is ModelOption =>
 							Boolean(m) &&
 							typeof (m as ModelOption).id === "string" &&
 							typeof (m as ModelOption).label === "string"
 					)
 				: [],
-			sessions: Array.isArray(raw.sessions)
-				? raw.sessions
+			sessions: Array.isArray(data.sessions)
+				? data.sessions
 						.filter(
-							(s: unknown) =>
+							(s: unknown): s is ChatSessionRecord =>
 								Boolean(s) &&
 								typeof (s as ChatSessionRecord).id === "string" &&
 								typeof (s as ChatSessionRecord).title === "string" &&
@@ -507,7 +592,7 @@ export default class AntigravityChatPlugin extends Plugin {
 						.slice(0, MAX_SAVED_SESSIONS)
 				: [],
 			activeSessionId:
-				typeof raw.activeSessionId === "string" ? raw.activeSessionId : "",
+				typeof data.activeSessionId === "string" ? data.activeSessionId : "",
 		};
 	}
 
@@ -523,7 +608,7 @@ class AntigravityChatView extends ItemView {
 	plugin: AntigravityChatPlugin;
 	private currentSessionId: string | null = null;
 	private conversationId: string | null = null;
-	private activeProcess: ChildProcess | null = null;
+	private activeProcess: TypedChildProcess | null = null;
 	private isAborted = false;
 	private turnCounter = 0;
 	private sessionComponent: Component = new Component();
@@ -573,7 +658,9 @@ class AntigravityChatView extends ItemView {
 			this.textareaEl.value = text;
 		}
 		applyElementStyle(this.textareaEl, { height: "auto" });
-		applyElementStyle(this.textareaEl, { height: `${Math.min(this.textareaEl.scrollHeight, 150)}px` });
+		applyElementStyle(this.textareaEl, {
+			height: `${Math.min(this.textareaEl.scrollHeight, 150)}px`,
+		});
 		if (focus) {
 			this.textareaEl.focus();
 			const end = this.textareaEl.value.length;
@@ -658,7 +745,6 @@ class AntigravityChatView extends ItemView {
 
 		this.syncActiveFileState();
 
-		// Header
 		const header = container.createDiv({ cls: "ag-header" });
 		const brand = header.createDiv({ cls: "ag-header-brand" });
 		const brandIcon = brand.createSpan({ cls: "ag-header-icon" });
@@ -695,7 +781,6 @@ class AntigravityChatView extends ItemView {
 		const historyMenu = header.createDiv({ cls: "ag-history-menu" });
 		this.historyMenuEl = historyMenu;
 
-		// Area messaggi + scroll intelligente
 		const messagesWrap = container.createDiv({ cls: "ag-messages-wrap" });
 		const messagesEl = messagesWrap.createDiv({ cls: "ag-messages" });
 
@@ -839,13 +924,32 @@ class AntigravityChatView extends ItemView {
 			});
 			clearAllBtn.type = "button";
 			clearAllBtn.disabled = this.plugin.settings.sessions.length === 0;
+			let armedConfirm = false;
+			let armTimer: number | null = null;
 			clearAllBtn.onclick = async (e) => {
 				e.stopPropagation();
+				if (!armedConfirm) {
+					armedConfirm = true;
+					clearAllBtn.setText("Conferma?");
+					if (armTimer !== null) window.clearTimeout(armTimer);
+					armTimer = window.setTimeout(() => {
+						armedConfirm = false;
+						clearAllBtn.setText("Svuota tutto");
+						armTimer = null;
+					}, 4000);
+					return;
+				}
+				if (armTimer !== null) {
+					window.clearTimeout(armTimer);
+					armTimer = null;
+				}
+				armedConfirm = false;
 				this.plugin.settings.sessions = [];
 				await this.resetConversation();
 				historyMenu.removeClass("is-open");
 				new Notice("Cronologia chat svuotata");
 			};
+
 			const sessions = this.plugin.settings.sessions;
 			if (sessions.length === 0) {
 				historyMenu.createDiv({
@@ -899,8 +1003,9 @@ class AntigravityChatView extends ItemView {
 		};
 
 		this.registerDomEvent(document, "click", (e: MouseEvent) => {
-			const target = e.target as Node;
+			const target = e.target;
 			if (
+				target instanceof Node &&
 				historyMenu.hasClass("is-open") &&
 				!historyMenu.contains(target) &&
 				!historyBtn.contains(target)
@@ -909,7 +1014,6 @@ class AntigravityChatView extends ItemView {
 			}
 		});
 
-		// Ripristina l'ultima sessione salvata all'avvio
 		const initialSession = this.plugin.settings.activeSessionId
 			? this.plugin.settings.sessions.find(
 					(s) => s.id === this.plugin.settings.activeSessionId
@@ -921,7 +1025,6 @@ class AntigravityChatView extends ItemView {
 			showEmptyState();
 		}
 
-		// Navigazione wikilink interni
 		messagesEl.addEventListener("click", (evt: MouseEvent) => {
 			const target = evt.target as HTMLElement;
 			const link = target.closest("a.internal-link") as HTMLAnchorElement | null;
@@ -940,7 +1043,6 @@ class AntigravityChatView extends ItemView {
 			void this.resetConversation();
 		};
 
-		// Composer + menu @ + paste immagini
 		const composerWrap = container.createDiv({ cls: "ag-composer-wrap" });
 		const mentionMenu = composerWrap.createDiv({ cls: "ag-mention-menu" });
 		this.mentionMenuEl = mentionMenu;
@@ -954,7 +1056,9 @@ class AntigravityChatView extends ItemView {
 
 		const autoResize = () => {
 			applyElementStyle(textarea, { height: "auto" });
-			applyElementStyle(textarea, { height: `${Math.min(textarea.scrollHeight, 150)}px` });
+			applyElementStyle(textarea, {
+				height: `${Math.min(textarea.scrollHeight, 150)}px`,
+			});
 		};
 
 		const closeMentionMenu = () => {
@@ -997,10 +1101,11 @@ class AntigravityChatView extends ItemView {
 			}
 
 			const query = match[1].toLowerCase().trim();
+			const configDir = this.app.vault.configDir;
 			const files = this.app.vault
 				.getFiles()
 				.filter((f) => {
-					if (!query.startsWith(".obsidian") && isIgnoredVaultPath(f.path)) {
+					if (!query.startsWith(configDir) && isIgnoredVaultPath(f.path, configDir)) {
 						return false;
 					}
 					return (
@@ -1046,9 +1151,7 @@ class AntigravityChatView extends ItemView {
 			updateMentionMenu();
 		});
 
-		// Incolla immagini dagli appunti (Cmd/Ctrl + V) salvandole come allegato nel vault
 		textarea.addEventListener("paste", (e: ClipboardEvent) => {
-			void (async () => {
 			const items = e.clipboardData?.items;
 			if (!items) return;
 			for (let i = 0; i < items.length; i++) {
@@ -1059,33 +1162,32 @@ class AntigravityChatView extends ItemView {
 					if (!blob) continue;
 					const ext = item.type.split("/")[1]?.replace("jpeg", "jpg") || "png";
 					const fileName = `gemini-paste-${Date.now()}.${ext}`;
-					const buffer = await blob.arrayBuffer();
-					let targetPath = fileName;
-					targetPath = this.resolveAttachmentPath(
-						fileName,
-						this.lastActiveFile?.path ?? ""
-					);
-					const created = await this.app.vault.createBinary(targetPath, buffer);
-					const cursor = textarea.selectionStart ?? textarea.value.length;
-					const before = textarea.value.slice(0, cursor);
-					const after = textarea.value.slice(cursor);
-					const prefix = before.length > 0 && !/\s$/.test(before) ? " " : "";
-					const insertion = `${prefix}@"${created.path}" `;
-					textarea.value = before + insertion + after;
-					const newPos = before.length + insertion.length;
-					textarea.setSelectionRange(newPos, newPos);
-					autoResize();
-					new Notice(`Immagine allegata: ${created.name}`);
+					void (async () => {
+						const buffer = await blob.arrayBuffer();
+						const targetPath = this.resolveAttachmentPath(
+							fileName,
+							this.lastActiveFile?.path ?? ""
+						);
+						const created = await this.app.vault.createBinary(targetPath, buffer);
+						const cursor = textarea.selectionStart ?? textarea.value.length;
+						const before = textarea.value.slice(0, cursor);
+						const after = textarea.value.slice(cursor);
+						const prefix = before.length > 0 && !/\s$/.test(before) ? " " : "";
+						const insertion = `${prefix}@"${created.path}" `;
+						textarea.value = before + insertion + after;
+						const newPos = before.length + insertion.length;
+						textarea.setSelectionRange(newPos, newPos);
+						autoResize();
+						new Notice(`Immagine allegata: ${created.name}`);
+					})().catch(() => {});
 					break;
 				}
 			}
-			})().catch(() => {});
 		});
 
 		const footer = composer.createDiv({ cls: "ag-composer-footer" });
 		const footerLeft = footer.createDiv({ cls: "ag-footer-left" });
 
-		// Chip file attivo (qualsiasi formato) / selezione
 		const chip = footerLeft.createEl("button", { cls: "ag-context-chip" });
 		chip.type = "button";
 		const chipIcon = chip.createSpan({ cls: "ag-chip-icon" });
@@ -1102,7 +1204,6 @@ class AntigravityChatView extends ItemView {
 
 		const modelRow = footerLeft.createDiv({ cls: "ag-model-row" });
 
-		// Selettore unico modello
 		const modelSelect = modelRow.createEl("select", {
 			cls: "ag-select ag-select-subtle",
 		});
@@ -1243,7 +1344,7 @@ class AntigravityChatView extends ItemView {
 	private loadAvailableModels() {
 		const binary = resolveAgyBinary(this.plugin.settings.binaryPath);
 
-		execFile(
+		cpMod.execFile(
 			binary,
 			["models"],
 			{
@@ -1251,7 +1352,7 @@ class AntigravityChatView extends ItemView {
 				timeout: 5000,
 				shell: needsWindowsShell(binary),
 			},
-			async (err: Error | null, stdout: string) => {
+			(err: Error | null, stdout: string) => {
 				if (err || !stdout) return;
 				const parsedModels: ModelOption[] = [];
 				for (const rawLine of stripAnsi(stdout).split("\n")) {
@@ -1270,7 +1371,7 @@ class AntigravityChatView extends ItemView {
 						JSON.stringify(this.plugin.settings.cachedModels);
 					if (changed) {
 						this.plugin.settings.cachedModels = parsedModels;
-						await this.plugin.saveSettings();
+						void this.plugin.saveSettings();
 					}
 					this.populateModels([DEFAULT_MODEL_OPTION, ...parsedModels]);
 				}
@@ -1302,9 +1403,10 @@ class AntigravityChatView extends ItemView {
 		}
 	}
 
-	async onClose() {
+	onClose(): Promise<void> {
 		this.abortRunningProcess();
 		this.sessionComponent.unload();
+		return Promise.resolve();
 	}
 
 	private async flushOpenEditors(): Promise<void> {
@@ -1321,11 +1423,12 @@ class AntigravityChatView extends ItemView {
 
 	private async captureVaultSnapshot(): Promise<SnapshotDict> {
 		const map: SnapshotDict = {};
+		const configDir = this.app.vault.configDir;
 		const files = this.app.vault.getFiles();
 		let totalBytes = 0;
 
 		for (const file of files) {
-			if (isIgnoredVaultPath(file.path)) continue;
+			if (isIgnoredVaultPath(file.path, configDir)) continue;
 
 			const ext = file.extension.toLowerCase();
 			let textContent: string | null = null;
@@ -1367,9 +1470,10 @@ class AntigravityChatView extends ItemView {
 
 	private computeVaultChanges(beforeMap: SnapshotDict): VaultChangeEntry[] {
 		const changes: VaultChangeEntry[] = [];
+		const configDir = this.app.vault.configDir;
 		const afterFiles = this.app.vault
 			.getFiles()
-			.filter((f) => !isIgnoredVaultPath(f.path));
+			.filter((f) => !isIgnoredVaultPath(f.path, configDir));
 		const afterPaths = new Set<string>();
 
 		for (const file of afterFiles) {
@@ -1449,7 +1553,6 @@ class AntigravityChatView extends ItemView {
 			} catch {
 				// Continua con gli altri file
 			} finally {
-				// Rilascia i riferimenti in RAM dopo il ripristino
 				ch.previousText = null;
 				ch.previousBinary = null;
 			}
@@ -1463,17 +1566,18 @@ class AntigravityChatView extends ItemView {
 		mode: AgentMode
 	): string {
 		const parts: string[] = [];
+		const configDir = this.app.vault.configDir;
 
 		if (mode !== "plan") {
-			parts.push(VAULT_OPERATION_INSTRUCTIONS);
+			parts.push(buildVaultOperationInstructions(configDir));
 		} else {
 			parts.push(
-				"Read-only Plan mode: always reply in the same language as the user, inspect the vault excluding .obsidian/, .git/, .trash/, and node_modules/, and do not modify any files."
+				`Read-only Plan mode: always reply in the same language as the user, inspect the vault excluding ${configDir}/, .git/, .trash/, and node_modules/, and do not modify any files.`
 			);
 		}
 
 		if (this.plugin.settings.vaultSafetyGuard) {
-			parts.push(OPTIONAL_VAULT_SAFETY_RULES);
+			parts.push(buildOptionalVaultSafetyRules(configDir));
 		}
 
 		if (this.plugin.settings.includeActiveNote && targetFile) {
@@ -1596,16 +1700,14 @@ class AntigravityChatView extends ItemView {
 		actionBtn.title = "Interrompi";
 		setIcon(actionBtn, "square");
 
-		let child: ChildProcess;
+		let child: TypedChildProcess;
 		try {
 			child = spawnAgyProcess(binary, args, vaultPath, getShellEnv());
 		} catch (err: unknown) {
 			beforeSnapshot = null;
 			const errMsg = err instanceof Error ? err.message : String(err);
 			const msg = `Impossibile avviare Antigravity CLI: ${errMsg}`;
-			botBubble.empty();
-			botBubble.addClass("ag-msg-error");
-			botBubble.setText(msg);
+			this.renderCliError(botBubble, msg);
 			await this.appendMessageToSession(userPrompt, { role: "error", text: msg });
 			this.resetButton(actionBtn);
 			return;
@@ -1634,24 +1736,24 @@ class AntigravityChatView extends ItemView {
 			if (!line) return;
 
 			try {
-				const obj = JSON.parse(line);
+				const obj = JSON.parse(line) as StreamJsonPayload;
 				const convId =
-					obj.conversation_id ||
-					obj.step_update?.conversation_id ||
+					obj.conversation_id ??
+					obj.step_update?.conversation_id ??
 					obj.result?.conversation_id;
-				if (convId) {
-					this.conversationId = String(convId);
+				if (typeof convId === "string" && convId) {
+					this.conversationId = convId;
 				}
 
-				if (obj.error) {
-					errorText = String(obj.error);
+				if (typeof obj.error === "string" && obj.error) {
+					errorText = obj.error;
 				}
 
-				const eventName = String(obj.event || "");
+				const eventName = typeof obj.event === "string" ? obj.event : "";
 
 				if (eventName === "step_update" && obj.step_update) {
 					const step = obj.step_update;
-					const stepType = String(step.step_type || "");
+					const stepType = typeof step.step_type === "string" ? step.step_type : "";
 					const toolName =
 						typeof step.tool_name === "string" ? step.tool_name : undefined;
 					const stepIndex =
@@ -1695,8 +1797,15 @@ class AntigravityChatView extends ItemView {
 					if (typeof res.response === "string" && res.response.trim()) {
 						finalResultText = res.response.trim();
 					}
-					if (res.status && res.status !== "SUCCESS" && !finalResultText) {
-						errorText = String(res.error || `Stato CLI: ${res.status}`);
+					if (
+						typeof res.status === "string" &&
+						res.status !== "SUCCESS" &&
+						!finalResultText
+					) {
+						errorText =
+							typeof res.error === "string" && res.error
+								? res.error
+								: `Stato CLI: ${res.status}`;
 					}
 				}
 			} catch {
@@ -1704,7 +1813,7 @@ class AntigravityChatView extends ItemView {
 			}
 		};
 
-		child.stdout?.on("data", (chunk: Buffer) => {
+		child.stdout?.on("data", (chunk) => {
 			if (currentTurn !== this.turnCounter) return;
 			lineBuffer += chunk.toString("utf-8");
 			const lines = lineBuffer.split("\n");
@@ -1714,192 +1823,201 @@ class AntigravityChatView extends ItemView {
 			}
 		});
 
-		child.stderr?.on("data", (chunk: Buffer) => {
+		child.stderr?.on("data", (chunk) => {
 			if (currentTurn !== this.turnCounter) return;
 			stderrBuf += stripAnsi(chunk.toString("utf-8"));
 		});
 
-		child.on("error", async () => {
+		child.on("error", () => {
 			window.clearTimeout(killTimer);
 			beforeSnapshot = null;
 			if (currentTurn !== this.turnCounter) return;
 			clearLiveStep();
 			const msg = `CLI non trovata (${binary}): verifica nelle impostazioni che Antigravity CLI sia installata.`;
-			botBubble.empty();
-			botBubble.addClass("ag-msg-error");
-			botBubble.setText(msg);
-			await this.appendMessageToSession(userPrompt, { role: "error", text: msg });
+			this.renderCliError(botBubble, msg);
+			void this.appendMessageToSession(userPrompt, { role: "error", text: msg });
 			this.resetButton(actionBtn);
 		});
 
-		child.on("close", async (code: number | null) => {
+		child.on("close", (code: number | null) => {
 			window.clearTimeout(killTimer);
 			if (currentTurn !== this.turnCounter) {
 				beforeSnapshot = null;
 				return;
 			}
 
-			if (lineBuffer.trim()) {
-				handleNdjsonLine(lineBuffer);
-			}
-			clearLiveStep();
-			this.resetButton(actionBtn);
+			void (async () => {
+				if (lineBuffer.trim()) {
+					handleNdjsonLine(lineBuffer);
+				}
+				clearLiveStep();
+				this.resetButton(actionBtn);
 
-			if (this.isAborted) {
-				beforeSnapshot = null;
-				const statusMsg = "Generazione interrotta.";
-				botBubble.empty();
-				botBubble.addClass("ag-msg-status");
-				botBubble.setText(statusMsg);
-				await this.appendMessageToSession(userPrompt, {
-					role: "status",
-					text: statusMsg,
-				});
-				return;
-			}
+				if (this.isAborted) {
+					beforeSnapshot = null;
+					const statusMsg = "Generazione interrotta.";
+					botBubble.empty();
+					botBubble.addClass("ag-msg-status");
+					botBubble.setText(statusMsg);
+					await this.appendMessageToSession(userPrompt, {
+						role: "status",
+						text: statusMsg,
+					});
+					return;
+				}
 
-			if (beforeSnapshot) {
-				await new Promise((resolve) => window.setTimeout(resolve, 250));
-			}
+				if (beforeSnapshot) {
+					await new Promise((resolve) => window.setTimeout(resolve, 250));
+				}
 
-			const replyText = (finalResultText || streamedText).trim();
-			const elapsedSec = ((Date.now() - startTime) / 1000).toFixed(1);
+				const replyText = (finalResultText || streamedText).trim();
+				const elapsedSec = ((Date.now() - startTime) / 1000).toFixed(1);
 
-			if (replyText) {
-				botBubble.empty();
-				streamPreviewEl = null;
-				await MarkdownRenderer.render(
-					this.app,
-					replyText,
-					botBubble,
-					targetFile?.path ?? "",
-					this.sessionComponent
-				);
+				if (replyText) {
+					botBubble.empty();
+					streamPreviewEl = null;
+					await MarkdownRenderer.render(
+						this.app,
+						replyText,
+						botBubble,
+						targetFile?.path ?? "",
+						this.sessionComponent
+					);
 
-				const changes = beforeSnapshot
-					? this.computeVaultChanges(beforeSnapshot)
-					: [];
-				// Rilascia subito lo snapshot completo del vault mantenendo solo i delta
-				beforeSnapshot = null;
+					const changes = beforeSnapshot
+						? this.computeVaultChanges(beforeSnapshot)
+						: [];
+					beforeSnapshot = null;
 
-				let changesBox: HTMLDivElement | null = null;
-				if (changes.length > 0) {
-					changesBox = botWrap.createDiv({ cls: "ag-changes-box" });
-					for (const ch of changes) {
-						const pill = changesBox.createEl("button", {
-							cls: `ag-file-pill${ch.kind === "deleted" ? " is-deleted" : ""}`,
-						});
-						pill.type = "button";
-						const badge = pill.createSpan({
-							cls: `ag-file-badge${ch.kind === "deleted" ? " is-del" : ""}`,
-							text:
+					let changesBox: HTMLDivElement | null = null;
+					if (changes.length > 0) {
+						changesBox = botWrap.createDiv({ cls: "ag-changes-box" });
+						for (const ch of changes) {
+							const pill = changesBox.createEl("button", {
+								cls: `ag-file-pill${ch.kind === "deleted" ? " is-deleted" : ""}`,
+							});
+							pill.type = "button";
+							const badge = pill.createSpan({
+								cls: `ag-file-badge${ch.kind === "deleted" ? " is-del" : ""}`,
+								text:
+									ch.kind === "created"
+										? "+"
+										: ch.kind === "modified"
+											? "~"
+											: "-",
+							});
+							badge.title =
 								ch.kind === "created"
-									? "+"
+									? "Creato"
 									: ch.kind === "modified"
-										? "~"
-										: "-",
-						});
-						badge.title =
-							ch.kind === "created"
-								? "Creato"
-								: ch.kind === "modified"
-									? "Modificato"
-									: "Eliminato";
-						const shortName = ch.path.includes("/")
-							? ch.path.slice(ch.path.lastIndexOf("/") + 1)
-							: ch.path;
-						pill.createSpan({ text: shortName });
-						pill.title = ch.path;
-						if (ch.kind !== "deleted") {
-							pill.onclick = () => {
-								void this.app.workspace.openLinkText(ch.path, "", false);
-							};
+										? "Modificato"
+										: "Eliminato";
+							const shortName = ch.path.includes("/")
+								? ch.path.slice(ch.path.lastIndexOf("/") + 1)
+								: ch.path;
+							pill.createSpan({ text: shortName });
+							pill.title = ch.path;
+							if (ch.kind !== "deleted") {
+								pill.onclick = () => {
+									void this.app.workspace.openLinkText(ch.path, "", false);
+								};
+							}
 						}
 					}
-				}
 
-				const meta = botWrap.createDiv({ cls: "ag-msg-meta" });
-				meta.createSpan({ text: `${elapsedSec}s` });
+					const meta = botWrap.createDiv({ cls: "ag-msg-meta" });
+					meta.createSpan({ text: `${elapsedSec}s` });
 
-				const metaActions = meta.createDiv({ cls: "ag-meta-actions" });
+					const metaActions = meta.createDiv({ cls: "ag-meta-actions" });
 
-				const restorableChanges = changes.filter(
-					(c) =>
-						c.kind === "created" ||
-						c.previousText !== null ||
-						c.previousBinary !== null
-				);
-				if (restorableChanges.length > 0) {
-					const restoreBtn = metaActions.createEl("button", {
-						cls: "ag-mini-btn ag-mini-btn-warn",
+					const restorableChanges = changes.filter(
+						(c) =>
+							c.kind === "created" ||
+							c.previousText !== null ||
+							c.previousBinary !== null
+					);
+					if (restorableChanges.length > 0) {
+						const restoreBtn = metaActions.createEl("button", {
+							cls: "ag-mini-btn ag-mini-btn-warn",
+						});
+						restoreBtn.type = "button";
+						const rIcon = restoreBtn.createSpan();
+						setIcon(rIcon, "rotate-ccw");
+						const rLabel = restoreBtn.createSpan({
+							text:
+								restorableChanges.length === 1
+									? "Ripristina"
+									: `Ripristina (${restorableChanges.length})`,
+						});
+						restoreBtn.onclick = async () => {
+							const count = await this.rollbackVaultChanges(restorableChanges);
+							rLabel.setText(`Ripristinati (${count})`);
+							restoreBtn.disabled = true;
+							if (changesBox) {
+								applyElementStyle(changesBox, { opacity: "0.55" });
+							}
+							const openRestored = restorableChanges.filter((c) =>
+								this.isFileOpenInEditor(c.path)
+							);
+							if (openRestored.length > 0) {
+								new Notice(
+									`Ripristinati ${count} file (alcuni sono aperti nell'editor: controlla la vista).`
+								);
+							} else {
+								new Notice(`Ripristinati ${count} file nel vault`);
+							}
+						};
+					}
+
+					const copyBtn = metaActions.createEl("button", {
+						cls: "ag-mini-btn",
 					});
-					restoreBtn.type = "button";
-					const rIcon = restoreBtn.createSpan();
-					setIcon(rIcon, "rotate-ccw");
-					const rLabel = restoreBtn.createSpan({
-						text:
-							restorableChanges.length === 1
-								? "Ripristina"
-								: `Ripristina (${restorableChanges.length})`,
-					});
-					restoreBtn.onclick = async () => {
-						const count = await this.rollbackVaultChanges(restorableChanges);
-						rLabel.setText(`Ripristinati (${count})`);
-						restoreBtn.disabled = true;
-						if (changesBox) {
-							applyElementStyle(changesBox, { opacity: "0.55" });
-						}
-						new Notice(`Ripristinati ${count} file nel vault`);
+					copyBtn.type = "button";
+					copyBtn.title = "Copia risposta";
+					const cIcon = copyBtn.createSpan();
+					setIcon(cIcon, "copy");
+					const cLabel = copyBtn.createSpan({ text: "Copia" });
+
+					copyBtn.onclick = async () => {
+						await navigator.clipboard.writeText(replyText);
+						setIcon(cIcon, "check");
+						cLabel.setText("Copiato");
+						window.setTimeout(() => {
+							setIcon(cIcon, "copy");
+							cLabel.setText("Copia");
+						}, 1500);
 					};
+
+					await this.appendMessageToSession(userPrompt, {
+						role: "assistant",
+						text: replyText,
+						elapsedSec,
+						changes: changes.map((c) => ({ path: c.path, kind: c.kind })),
+					});
+				} else {
+					beforeSnapshot = null;
+					const errDetail =
+						errorText ||
+						stderrBuf.trim() ||
+						`Nessuna risposta dalla CLI (exit code ${code ?? "?"}).`;
+					botBubble.empty();
+					botBubble.addClass("ag-msg-error");
+					botBubble.setText(errDetail);
+					await this.appendMessageToSession(userPrompt, {
+						role: "error",
+						text: errDetail,
+					});
 				}
-
-				const copyBtn = metaActions.createEl("button", {
-					cls: "ag-mini-btn",
-				});
-				copyBtn.type = "button";
-				copyBtn.title = "Copia risposta";
-				const cIcon = copyBtn.createSpan();
-				setIcon(cIcon, "copy");
-				const cLabel = copyBtn.createSpan({ text: "Copia" });
-
-				copyBtn.onclick = async () => {
-					await navigator.clipboard.writeText(replyText);
-					setIcon(cIcon, "check");
-					cLabel.setText("Copiato");
-					window.setTimeout(() => {
-						setIcon(cIcon, "copy");
-						cLabel.setText("Copia");
-					}, 1500);
-				};
-
-				await this.appendMessageToSession(userPrompt, {
-					role: "assistant",
-					text: replyText,
-					elapsedSec,
-					changes: changes.map((c) => ({ path: c.path, kind: c.kind })),
-				});
-			} else {
-				beforeSnapshot = null;
-				const errDetail =
-					errorText ||
-					stderrBuf.trim() ||
-					`Nessuna risposta dalla CLI (exit code ${code ?? "?"}).`;
-				botBubble.empty();
-				botBubble.addClass("ag-msg-error");
-				botBubble.setText(errDetail);
-				await this.appendMessageToSession(userPrompt, {
-					role: "error",
-					text: errDetail,
-				});
-			}
-			scrollToBottom(false);
+				scrollToBottom(false);
+			})().catch(() => {});
 		});
 	}
 
 	private resolveAttachmentPath(fileName: string, folderHint: string): string {
-		const base = folderHint && folderHint.includes("/")
-			? `${folderHint.slice(0, folderHint.lastIndexOf("/"))}/${fileName}`
-			: fileName;
+		const base =
+			folderHint && folderHint.includes("/")
+				? `${folderHint.slice(0, folderHint.lastIndexOf("/"))}/${fileName}`
+				: fileName;
 		if (!this.app.vault.getAbstractFileByPath(base)) {
 			return base;
 		}
@@ -1913,6 +2031,43 @@ class AntigravityChatView extends ItemView {
 			}
 		}
 		return `${stem}-${Date.now()}${ext}`;
+	}
+
+	private openPluginSettings() {
+		const setting = (
+			this.app as unknown as {
+				setting?: { open?: () => void; openTabById?: (id: string) => void };
+			}
+		).setting;
+		if (setting?.open) {
+			setting.open();
+			setting.openTabById?.(this.plugin.manifest.id);
+		} else {
+			new Notice("Apri Impostazioni → Plugin della community → Antigravity Gemini Chat");
+		}
+	}
+
+	private isFileOpenInEditor(filePath: string): boolean {
+		let isOpen = false;
+		this.app.workspace.iterateAllLeaves((leaf) => {
+			if (leaf.view instanceof MarkdownView && leaf.view.file?.path === filePath) {
+				isOpen = true;
+			}
+		});
+		return isOpen;
+	}
+
+	private renderCliError(botBubble: HTMLElement, message: string) {
+		botBubble.empty();
+		botBubble.addClass("ag-msg-error");
+		botBubble.createDiv({ text: message });
+		const actions = botBubble.createDiv({ cls: "ag-msg-meta" });
+		const settingsBtn = actions.createEl("button", {
+			cls: "ag-mini-btn",
+			text: "Apri impostazioni",
+		});
+		settingsBtn.type = "button";
+		settingsBtn.onclick = () => this.openPluginSettings();
 	}
 
 	private resetButton(actionBtn: HTMLButtonElement) {
@@ -1968,7 +2123,7 @@ class AntigravitySettingTab extends PluginSettingTab {
 			);
 
 		new Setting(containerEl)
-			.setName("Limita operazioni su .obsidian/ e rinomina note")
+			.setName("Limita operazioni sulla cartella di configurazione e rinomina note")
 			.setDesc(
 				"Consigliato se il vault non è sotto controllo versione Git."
 			)
@@ -2001,7 +2156,7 @@ class AntigravitySettingTab extends PluginSettingTab {
 						diagBox.removeClass("is-error");
 						diagBox.setText(`Verifica in corso su: ${binary}...`);
 
-						execFile(
+						cpMod.execFile(
 							binary,
 							["--version"],
 							{ env, timeout: 5000, shell },
@@ -2009,7 +2164,7 @@ class AntigravitySettingTab extends PluginSettingTab {
 								if (verErr) {
 									if (!diagBox) return;
 									diagBox.addClass("is-error");
-									const existsNote = fs.existsSync(binary)
+									const existsNote = fsMod.existsSync(binary)
 										? "Il file esiste ma non risponde."
 										: "Eseguibile non trovato sul percorso indicato.";
 									diagBox.setText(
@@ -2020,7 +2175,7 @@ class AntigravitySettingTab extends PluginSettingTab {
 
 								const versionStr = stripAnsi(verOut).trim() || "rilevata";
 
-								execFile(
+								cpMod.execFile(
 									binary,
 									["models"],
 									{ env, timeout: 6000, shell },
