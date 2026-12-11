@@ -1730,7 +1730,7 @@ class AntigravityChatView extends ItemView {
 			const msg = `Impossibile avviare Antigravity CLI: ${errMsg}`;
 			this.renderCliError(botBubble, msg);
 			await this.appendMessageToSession(userPrompt, { role: "error", text: msg });
-			this.resetButton(actionBtn, child);
+			this.resetButton(actionBtn);
 			return;
 		}
 
