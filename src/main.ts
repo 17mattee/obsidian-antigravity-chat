@@ -17,6 +17,7 @@ import type { ChildProcess } from "child_process";
 
 const VIEW_TYPE_ANTIGRAVITY = "antigravity-chat-view";
 const PROCESS_TIMEOUT_MS = 600_000;
+const MAX_SNAPSHOT_BYTES = 512 * 1024;
 
 type AgentMode = "plan" | "accept-edits" | "auto";
 
@@ -25,10 +26,49 @@ interface ModelOption {
 	label: string;
 }
 
+interface FileSnapshot {
+	path: string;
+	mtime: number;
+	size: number;
+	textContent: string | null;
+}
+
+interface VaultChangeEntry {
+	path: string;
+	kind: "created" | "modified" | "deleted";
+	previousText: string | null;
+}
+
 const DEFAULT_MODEL_OPTION: ModelOption = {
 	id: "",
 	label: "Default",
 };
+
+const TEXT_EXTENSIONS = new Set([
+	"md",
+	"canvas",
+	"txt",
+	"json",
+	"csv",
+	"tsv",
+	"tex",
+	"bib",
+	"py",
+	"c",
+	"cpp",
+	"h",
+	"hpp",
+	"java",
+	"js",
+	"ts",
+	"html",
+	"css",
+	"xml",
+	"yaml",
+	"yml",
+	"sh",
+	"zsh",
+]);
 
 interface AntigravitySettings {
 	binaryPath: string;
@@ -48,16 +88,19 @@ const DEFAULT_SETTINGS: AntigravitySettings = {
 	cachedModels: [],
 };
 
-const DIRECT_EDIT_INSTRUCTIONS = [
-	"Modalità operativa diretta nel vault Obsidian:",
-	"- Quando l'utente chiede di creare, modificare, riorganizzare, rinominare, eliminare o convertire file (Markdown, Canvas, PDF, immagini, documenti o altri file nel vault), applica direttamente le modifiche ai file su disco usando i tuoi tool (write_to_file, replace_file_content, multi_replace_file_content, run_command, ecc.).",
-	"- Non incollare in chat l'intero contenuto riscritto della nota se lo hai già applicato al file: rispondi in chat solo con un riepilogo sintetico e preciso delle operazioni eseguite.",
-	"- Per file binari o non testuali (PDF, immagini, DOCX, XLSX, ecc.), puoi ispezionarli con view_file oppure elaborarlosi/generarli tramite run_command (Python o utility macOS come textutil, sips, ecc.) direttamente nella directory del vault.",
-	"- Quando modifichi note Markdown esistenti, preserva l'eventuale frontmatter YAML (---) e la sintassi LaTeX ($...$, $$...$$) salvo diversa richiesta.",
+const VAULT_OPERATION_INSTRUCTIONS = [
+	"Contesto operativo del vault Obsidian:",
+	"- Lavori direttamente nella root del vault Obsidian.",
+	"- Quando cerchi o elenchi file nel vault, ignora sempre le cartelle nascoste .obsidian/ e .git/ (salvo richiesta esplicita dell'utente) per mantenere rapide le operazioni.",
+	"- Quando l'utente chiede di creare, modificare, riorganizzare, rinominare, spostare, eliminare o convertire file (Markdown, Canvas, PDF, immagini, documenti Office, script, ecc.), esegui direttamente le modifiche sui file su disco tramite i tuoi tool (write_to_file, replace_file_content, multi_replace_file_content, run_command, ecc.).",
+	"- Non incollare in chat l'intero testo riscritto se lo hai già applicato ai file: rispondi in chat solo con un riepilogo conciso dei file creati/modificati e delle azioni eseguite.",
+	"- Per i file .canvas, mantieni rigorosamente valido il formato JSON Obsidian (oggetti nodes e edges con id univoci, type, x, y, width, height).",
+	"- Per file binari (PDF, immagini, DOCX, XLSX, ecc.), ispezionali con view_file oppure elaborali/generali via run_command (Python3 o utility macOS come textutil, sips, mdls) direttamente nel vault.",
+	"- Nelle note Markdown esistenti, preserva eventuale frontmatter YAML (---) e formule LaTeX ($...$, $$...$$) salvo diversa richiesta.",
 ].join("\n");
 
 const OPTIONAL_VAULT_SAFETY_RULES = [
-	"Restrizioni attive (su richiesta dell'utente):",
+	"Restrizioni attive (configurate dall'utente):",
 	"- Non leggere, modificare o eliminare file nella cartella .obsidian/.",
 	"- Non rinominare né eliminare file .md esistenti.",
 ].join("\n");
@@ -149,6 +192,18 @@ export default class AntigravityChatPlugin extends Plugin {
 			callback: () => this.activateView(),
 		});
 
+		this.addCommand({
+			id: "new-antigravity-chat",
+			name: "Nuova sessione chat Gemini",
+			callback: async () => {
+				await this.activateView();
+				const leaf = this.app.workspace.getLeavesOfType(VIEW_TYPE_ANTIGRAVITY)[0];
+				if (leaf && leaf.view instanceof AntigravityChatView) {
+					leaf.view.resetConversation();
+				}
+			},
+		});
+
 		this.addSettingTab(new AntigravitySettingTab(this.app, this));
 	}
 
@@ -214,6 +269,7 @@ class AntigravityChatView extends ItemView {
 	private conversationId: string | null = null;
 	private activeProcess: ChildProcess | null = null;
 	private isAborted = false;
+	private turnCounter = 0;
 	private sessionComponent: Component = new Component();
 	private contextChipEl: HTMLButtonElement | null = null;
 	private chipTextEl: HTMLSpanElement | null = null;
@@ -221,6 +277,7 @@ class AntigravityChatView extends ItemView {
 	private mentionMenuEl: HTMLDivElement | null = null;
 	private mentionMatches: TFile[] = [];
 	private mentionSelectedIndex = 0;
+	private resetUiCallback: (() => void) | null = null;
 
 	private lastActiveFile: TFile | null = null;
 	private lastSelectionText = "";
@@ -242,8 +299,27 @@ class AntigravityChatView extends ItemView {
 		return "bot";
 	}
 
-	async onOpen() {
+	public resetConversation() {
+		this.turnCounter++;
+		if (this.activeProcess) {
+			this.isAborted = true;
+			this.activeProcess.kill();
+			this.activeProcess = null;
+		}
+		this.conversationId = null;
+		this.sessionComponent.unload();
+		this.sessionComponent = new Component();
 		this.sessionComponent.load();
+		if (this.resetUiCallback) {
+			this.resetUiCallback();
+		}
+	}
+
+	async onOpen() {
+		this.sessionComponent.unload();
+		this.sessionComponent = new Component();
+		this.sessionComponent.load();
+
 		const viewContent = this.containerEl.children[1] as HTMLElement;
 		viewContent.empty();
 		viewContent.style.padding = "0";
@@ -320,6 +396,7 @@ class AntigravityChatView extends ItemView {
 			});
 			scrollBottomBtn.removeClass("is-visible");
 		};
+		this.resetUiCallback = showEmptyState;
 		showEmptyState();
 
 		// Navigazione wikilink interni
@@ -336,20 +413,9 @@ class AntigravityChatView extends ItemView {
 			}
 		});
 
-		newChatBtn.onclick = () => {
-			if (this.activeProcess) {
-				this.isAborted = true;
-				this.activeProcess.kill();
-				this.activeProcess = null;
-			}
-			this.conversationId = null;
-			this.sessionComponent.unload();
-			this.sessionComponent = new Component();
-			this.sessionComponent.load();
-			showEmptyState();
-		};
+		newChatBtn.onclick = () => this.resetConversation();
 
-		// Composer + menu @ (tutti i file del vault: md, pdf, immagini, canvas, ecc.)
+		// Composer + menu @ (supporta nomi file con spazi, PDF, immagini, canvas, ecc.)
 		const composerWrap = container.createDiv({ cls: "ag-composer-wrap" });
 		const mentionMenu = composerWrap.createDiv({ cls: "ag-mention-menu" });
 		this.mentionMenuEl = mentionMenu;
@@ -376,7 +442,16 @@ class AntigravityChatView extends ItemView {
 			const cursor = textarea.selectionStart ?? textarea.value.length;
 			const before = textarea.value.slice(0, cursor);
 			const after = textarea.value.slice(cursor);
-			const replacedBefore = before.replace(/@([^\s@]*)$/, `@"${file.path}" `);
+			const replacedBefore = before.replace(
+				/(?:^|\s)@([^@\n]{0,45})$/,
+				(fullMatch) => {
+					const leadingSpace =
+						fullMatch.startsWith(" ") || fullMatch.startsWith("\t")
+							? fullMatch[0]
+							: "";
+					return `${leadingSpace}@"${file.path}" `;
+				}
+			);
 			textarea.value = replacedBefore + after;
 			const newCursor = replacedBefore.length;
 			textarea.setSelectionRange(newCursor, newCursor);
@@ -388,14 +463,14 @@ class AntigravityChatView extends ItemView {
 		const updateMentionMenu = () => {
 			const cursor = textarea.selectionStart ?? textarea.value.length;
 			const before = textarea.value.slice(0, cursor);
-			const match = before.match(/(?:^|\s)@([^\s@]*)$/);
+			const match = before.match(/(?:^|\s)@([^@\n]{0,45})$/);
 
 			if (!match) {
 				closeMentionMenu();
 				return;
 			}
 
-			const query = match[1].toLowerCase();
+			const query = match[1].toLowerCase().trim();
 			const files = this.app.vault
 				.getFiles()
 				.filter((f) => {
@@ -406,6 +481,12 @@ class AntigravityChatView extends ItemView {
 						f.name.toLowerCase().includes(query) ||
 						f.path.toLowerCase().includes(query)
 					);
+				})
+				.sort((a, b) => {
+					const aStarts = a.basename.toLowerCase().startsWith(query) ? 0 : 1;
+					const bStarts = b.basename.toLowerCase().startsWith(query) ? 0 : 1;
+					if (aStarts !== bStarts) return aStarts - bStarts;
+					return a.basename.localeCompare(b.basename);
 				})
 				.slice(0, 8);
 
@@ -501,6 +582,7 @@ class AntigravityChatView extends ItemView {
 
 		const triggerSend = () => {
 			if (this.activeProcess) {
+				this.turnCounter++;
 				this.isAborted = true;
 				this.activeProcess.kill();
 				this.activeProcess = null;
@@ -661,12 +743,126 @@ class AntigravityChatView extends ItemView {
 	}
 
 	async onClose() {
+		this.turnCounter++;
 		if (this.activeProcess) {
 			this.isAborted = true;
 			this.activeProcess.kill();
 			this.activeProcess = null;
 		}
 		this.sessionComponent.unload();
+	}
+
+	private async flushOpenEditors(): Promise<void> {
+		const saves: Promise<void>[] = [];
+		this.app.workspace.iterateAllLeaves((leaf) => {
+			if (leaf.view instanceof MarkdownView) {
+				saves.push(leaf.view.save());
+			}
+		});
+		if (saves.length > 0) {
+			await Promise.allSettled(saves);
+		}
+	}
+
+	private async captureVaultSnapshot(): Promise> {
+		const map = new Map<string, FileSnapshot>();
+		const files = this.app.vault.getFiles();
+
+		for (const file of files) {
+			if (file.path.startsWith(".obsidian/")) continue;
+			const ext = file.extension.toLowerCase();
+			let textContent: string | null = null;
+			if (TEXT_EXTENSIONS.has(ext) && file.stat.size <= MAX_SNAPSHOT_BYTES) {
+				try {
+					textContent = await this.app.vault.cachedRead(file);
+				} catch {
+					textContent = null;
+				}
+			}
+			map.set(file.path, {
+				path: file.path,
+				mtime: file.stat.mtime,
+				size: file.stat.size,
+				textContent,
+			});
+		}
+		return map;
+	}
+
+	private computeVaultChanges(
+		beforeMap: Map<string, FileSnapshot>
+	): VaultChangeEntry[] {
+		const changes: VaultChangeEntry[] = [];
+		const afterFiles = this.app.vault
+			.getFiles()
+			.filter((f) => !f.path.startsWith(".obsidian/"));
+		const afterPaths = new Set<string>();
+
+		for (const file of afterFiles) {
+			afterPaths.add(file.path);
+			const prev = beforeMap.get(file.path);
+			if (!prev) {
+				changes.push({
+					path: file.path,
+					kind: "created",
+					previousText: null,
+				});
+			} else if (
+				file.stat.mtime !== prev.mtime ||
+				file.stat.size !== prev.size
+			) {
+				changes.push({
+					path: file.path,
+					kind: "modified",
+					previousText: prev.textContent,
+				});
+			}
+		}
+
+		for (const [oldPath, prev] of beforeMap.entries()) {
+			if (!afterPaths.has(oldPath)) {
+				changes.push({
+					path: oldPath,
+					kind: "deleted",
+					previousText: prev.textContent,
+				});
+			}
+		}
+
+		return changes;
+	}
+
+	private async rollbackVaultChanges(changes: VaultChangeEntry[]): Promise<number> {
+		let restoredCount = 0;
+		for (const ch of changes) {
+			try {
+				if (ch.kind === "created") {
+					const createdFile = this.app.vault.getAbstractFileByPath(ch.path);
+					if (createdFile instanceof TFile) {
+						await this.app.vault.trash(createdFile, true);
+						restoredCount++;
+					}
+				} else if (ch.kind === "modified" && ch.previousText !== null) {
+					const modFile = this.app.vault.getAbstractFileByPath(ch.path);
+					if (modFile instanceof TFile) {
+						await this.app.vault.modify(modFile, ch.previousText);
+						restoredCount++;
+					}
+				} else if (ch.kind === "deleted" && ch.previousText !== null) {
+					const folderPath = ch.path.includes("/")
+						? ch.path.slice(0, ch.path.lastIndexOf("/"))
+						: "";
+					if (folderPath && !this.app.vault.getAbstractFileByPath(folderPath)) {
+						await this.app.vault.createFolder(folderPath);
+					}
+					await this.app.vault.create(ch.path, ch.previousText);
+					restoredCount++;
+				}
+			} catch {
+				// Continua con gli altri file
+			}
+		}
+		return restoredCount;
 	}
 
 	private buildPromptWithContext(
@@ -677,7 +873,11 @@ class AntigravityChatView extends ItemView {
 		const parts: string[] = [];
 
 		if (mode !== "plan") {
-			parts.push(DIRECT_EDIT_INSTRUCTIONS);
+			parts.push(VAULT_OPERATION_INSTRUCTIONS);
+		} else {
+			parts.push(
+				"Modalità Plan (sola lettura): analizza il vault escludendo .obsidian/ e .git/, senza modificare file."
+			);
 		}
 
 		if (this.plugin.settings.vaultSafetyGuard) {
@@ -725,6 +925,7 @@ class AntigravityChatView extends ItemView {
 			return;
 		}
 
+		const currentTurn = ++this.turnCounter;
 		const emptyState = messagesEl.querySelector(".ag-empty-state");
 		if (emptyState) emptyState.remove();
 
@@ -733,14 +934,14 @@ class AntigravityChatView extends ItemView {
 		const targetFile = this.lastActiveFile;
 		const mode = this.plugin.settings.defaultMode;
 
-		let backupContent: string | null = null;
-		if (targetFile && targetFile.extension === "md" && mode !== "plan") {
-			try {
-				backupContent = await this.app.vault.read(targetFile);
-			} catch {
-				backupContent = null;
-			}
+		// Salva su disco eventuali modifiche non ancora salvate negli editor aperti
+		if (mode !== "plan") {
+			await this.flushOpenEditors();
 		}
+
+		// Snapshot pre-esecuzione per rilevare tutte le modifiche sul vault
+		const beforeSnapshot =
+			mode !== "plan" ? await this.captureVaultSnapshot() : null;
 
 		const fullPrompt = this.buildPromptWithContext(userPrompt, targetFile, mode);
 
@@ -750,6 +951,22 @@ class AntigravityChatView extends ItemView {
 		const botWrap = messagesEl.createDiv({ cls: "ag-msg-bot-wrap" });
 		const botBubble = botWrap.createDiv({ cls: "ag-msg-bot" });
 		this.renderThinkingState(botBubble, "Elaborazione");
+
+		let liveStepEl: HTMLDivElement | null = null;
+		const setLiveStep = (label: string) => {
+			if (!liveStepEl) {
+				liveStepEl = botWrap.createDiv({ cls: "ag-live-step" });
+			}
+			liveStepEl.setText(label);
+			scrollToBottom(false);
+		};
+		const clearLiveStep = () => {
+			if (liveStepEl) {
+				liveStepEl.remove();
+				liveStepEl = null;
+			}
+		};
+
 		scrollToBottom(true);
 
 		const args: string[] = [
@@ -811,6 +1028,7 @@ class AntigravityChatView extends ItemView {
 		let stderrBuf = "";
 
 		const handleNdjsonLine = (rawLine: string) => {
+			if (currentTurn !== this.turnCounter) return;
 			const line = stripAnsi(rawLine).trim();
 			if (!line) return;
 
@@ -835,6 +1053,7 @@ class AntigravityChatView extends ItemView {
 					const stepType = String(step.step_type || "");
 
 					if (stepType === "agent_response") {
+						clearLiveStep();
 						if (typeof step.text_delta === "string" && step.text_delta.length > 0) {
 							if (!streamedText) {
 								botBubble.empty();
@@ -843,10 +1062,15 @@ class AntigravityChatView extends ItemView {
 							botBubble.setText(streamedText);
 							scrollToBottom(false);
 						}
-					} else if (stepType && stepType !== "user_input" && !streamedText) {
-						this.renderThinkingState(botBubble, `Operazione (${stepType})`);
+					} else if (stepType && stepType !== "user_input") {
+						if (!streamedText) {
+							this.renderThinkingState(botBubble, `Operazione (${stepType})`);
+						} else {
+							setLiveStep(`In corso: ${stepType}...`);
+						}
 					}
 				} else if (eventName === "result" && obj.result) {
+					clearLiveStep();
 					const res = obj.result;
 					if (typeof res.response === "string" && res.response.trim()) {
 						finalResultText = res.response.trim();
@@ -861,6 +1085,7 @@ class AntigravityChatView extends ItemView {
 		};
 
 		child.stdout?.on("data", (chunk: Buffer) => {
+			if (currentTurn !== this.turnCounter) return;
 			lineBuffer += chunk.toString("utf-8");
 			const lines = lineBuffer.split("\n");
 			lineBuffer = lines.pop() ?? "";
@@ -870,11 +1095,14 @@ class AntigravityChatView extends ItemView {
 		});
 
 		child.stderr?.on("data", (chunk: Buffer) => {
+			if (currentTurn !== this.turnCounter) return;
 			stderrBuf += stripAnsi(chunk.toString("utf-8"));
 		});
 
 		child.on("error", (err: Error) => {
 			window.clearTimeout(killTimer);
+			if (currentTurn !== this.turnCounter) return;
+			clearLiveStep();
 			botBubble.empty();
 			botBubble.addClass("ag-msg-error");
 			botBubble.setText(
@@ -885,9 +1113,12 @@ class AntigravityChatView extends ItemView {
 
 		child.on("close", async (code: number | null) => {
 			window.clearTimeout(killTimer);
+			if (currentTurn !== this.turnCounter) return;
+
 			if (lineBuffer.trim()) {
 				handleNdjsonLine(lineBuffer);
 			}
+			clearLiveStep();
 			this.resetButton(actionBtn);
 
 			if (this.isAborted) {
@@ -895,6 +1126,11 @@ class AntigravityChatView extends ItemView {
 				botBubble.addClass("ag-msg-status");
 				botBubble.setText("Generazione interrotta.");
 				return;
+			}
+
+			// Attende la sincronizzazione FSEvents di Obsidian prima di calcolare il diff
+			if (beforeSnapshot) {
+				await new Promise((resolve) => window.setTimeout(resolve, 250));
 			}
 
 			const replyText = (finalResultText || streamedText).trim();
@@ -910,33 +1146,72 @@ class AntigravityChatView extends ItemView {
 					this.sessionComponent
 				);
 
+				const changes = beforeSnapshot
+					? this.computeVaultChanges(beforeSnapshot)
+					: [];
+
+				if (changes.length > 0) {
+					const changesBox = botWrap.createDiv({ cls: "ag-changes-box" });
+					for (const ch of changes) {
+						const pill = changesBox.createEl("button", {
+							cls: `ag-file-pill${ch.kind === "deleted" ? " is-deleted" : ""}`,
+						});
+						pill.type = "button";
+						const badge = pill.createSpan({
+							cls: `ag-file-badge${ch.kind === "deleted" ? " is-del" : ""}`,
+							text:
+								ch.kind === "created"
+									? "+"
+									: ch.kind === "modified"
+										? "~"
+										: "-",
+						});
+						badge.title =
+							ch.kind === "created"
+								? "Creato"
+								: ch.kind === "modified"
+									? "Modificato"
+									: "Eliminato";
+						const shortName = ch.path.includes("/")
+							? ch.path.slice(ch.path.lastIndexOf("/") + 1)
+							: ch.path;
+						pill.createSpan({ text: shortName });
+						pill.title = ch.path;
+						if (ch.kind !== "deleted") {
+							pill.onclick = () => {
+								this.app.workspace.openLinkText(ch.path, "", false);
+							};
+						}
+					}
+				}
+
 				const meta = botWrap.createDiv({ cls: "ag-msg-meta" });
 				meta.createSpan({ text: `${elapsedSec}s` });
 
 				const metaActions = meta.createDiv({ cls: "ag-meta-actions" });
 
-				if (targetFile && backupContent !== null) {
-					try {
-						const currentContent = await this.app.vault.read(targetFile);
-						if (currentContent !== backupContent) {
-							const restoreBtn = metaActions.createEl("button", {
-								cls: "ag-mini-btn ag-mini-btn-warn",
-							});
-							restoreBtn.type = "button";
-							const rIcon = restoreBtn.createSpan();
-							setIcon(rIcon, "rotate-ccw");
-							const rLabel = restoreBtn.createSpan({ text: "Ripristina" });
-							const savedSnapshot = backupContent;
-							restoreBtn.onclick = async () => {
-								await this.app.vault.modify(targetFile, savedSnapshot);
-								rLabel.setText("Ripristinata");
-								restoreBtn.disabled = true;
-								new Notice(`Ripristinato: ${targetFile.basename}`);
-							};
-						}
-					} catch {
-						// Ignora se il file è stato rinominato o eliminato
-					}
+				const restorableChanges = changes.filter(
+					(c) => c.kind === "created" || c.previousText !== null
+				);
+				if (restorableChanges.length > 0) {
+					const restoreBtn = metaActions.createEl("button", {
+						cls: "ag-mini-btn ag-mini-btn-warn",
+					});
+					restoreBtn.type = "button";
+					const rIcon = restoreBtn.createSpan();
+					setIcon(rIcon, "rotate-ccw");
+					const rLabel = restoreBtn.createSpan({
+						text:
+							restorableChanges.length === 1
+								? "Ripristina"
+								: `Ripristina (${restorableChanges.length})`,
+					});
+					restoreBtn.onclick = async () => {
+						const count = await this.rollbackVaultChanges(restorableChanges);
+						rLabel.setText(`Ripristinati (${count})`);
+						restoreBtn.disabled = true;
+						new Notice(`Ripristinati ${count} file nel vault`);
+					};
 				}
 
 				const copyBtn = metaActions.createEl("button", {
