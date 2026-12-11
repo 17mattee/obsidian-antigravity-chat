@@ -23,8 +23,9 @@ const PROCESS_TIMEOUT_MS = 600_000;
 const MAX_TEXT_SNAPSHOT_BYTES = 512 * 1024;
 const MAX_BINARY_SNAPSHOT_BYTES = 5 * 1024 * 1024;
 const MAX_TOTAL_BINARY_BYTES = 25 * 1024 * 1024;
-const MAX_SAVED_SESSIONS = 25;
-const MAX_MESSAGES_PER_SESSION = 60;
+const MAX_SAVED_SESSIONS = 20;
+const MAX_MESSAGES_PER_SESSION = 40;
+const MAX_STORED_MESSAGE_CHARS = 24_000;
 
 type AgentMode = "plan" | "accept-edits" | "auto";
 
@@ -135,7 +136,7 @@ const VAULT_OPERATION_INSTRUCTIONS = [
 	"- Quando l'utente chiede di creare, modificare, riorganizzare, rinominare, spostare, eliminare o convertire file (Markdown, Canvas, PDF, immagini, documenti Office, script, ecc.), esegui direttamente le modifiche sui file su disco tramite i tuoi tool (write_to_file, replace_file_content, multi_replace_file_content, run_command, ecc.).",
 	"- Non incollare in chat l'intero testo riscritto se lo hai già applicato ai file: rispondi in chat solo con un riepilogo conciso dei file creati/modificati e delle azioni eseguite.",
 	"- Per i file .canvas, mantieni rigorosamente valido il formato JSON Obsidian (oggetti nodes e edges con id univoci, type, x, y, width, height).",
-	"- Per file binari (PDF, immagini, DOCX, XLSX, ecc.), ispezionali con view_file oppure elaborali/generali via run_command (Python3 o utility macOS come textutil, sips, mdls) direttamente nel vault.",
+	"- Per file binari (PDF, immagini, DOCX, XLSX, ecc.), ispezionali con view_file oppure elaborali/generali via run_command (Python3 o utility di sistema) direttamente nel vault.",
 	"- Nelle note Markdown esistenti, preserva eventuale frontmatter YAML (---) e formule LaTeX ($...$, $$...$$) salvo diversa richiesta.",
 ].join("\n");
 
@@ -180,6 +181,35 @@ function formatRelativeDate(ts: number): string {
 	return new Date(ts).toLocaleDateString();
 }
 
+function getExtraUnixDirs(): string[] {
+	const path = require("path");
+	const os = require("os");
+	const fs = require("fs");
+	const home = os.homedir();
+	const dirs = [
+		"/opt/homebrew/bin",
+		"/usr/local/bin",
+		"/home/linuxbrew/.linuxbrew/bin",
+		"/snap/bin",
+		path.join(home, ".local", "bin"),
+		path.join(home, ".npm-global", "bin"),
+		path.join(home, ".volta", "bin"),
+	];
+
+	const nvmVersionsDir = path.join(home, ".nvm", "versions", "node");
+	try {
+		if (fs.existsSync(nvmVersionsDir)) {
+			const versions = fs.readdirSync(nvmVersionsDir).sort().reverse();
+			for (const v of versions) {
+				dirs.push(path.join(nvmVersionsDir, v, "bin"));
+			}
+		}
+	} catch {
+		// Ignora se non accessibile
+	}
+	return dirs;
+}
+
 function resolveAgyBinary(configuredPath: string): string {
 	const fs = require("fs");
 	const path = require("path");
@@ -190,16 +220,14 @@ function resolveAgyBinary(configuredPath: string): string {
 	}
 
 	if (process.platform === "win32") {
+		const localAppData = process.env.LOCALAPPDATA || "";
+		const appData = process.env.APPDATA || "";
+		const programFiles = process.env.ProgramFiles || "C:\\Program Files";
 		const winCandidates = [
-			path.join(process.env.LOCALAPPDATA || "", "Programs", "Antigravity", "agy.exe"),
-			path.join(
-				process.env.LOCALAPPDATA || "",
-				"Programs",
-				"Antigravity",
-				"bin",
-				"agy.cmd"
-			),
-			path.join(process.env.APPDATA || "", "npm", "agy.cmd"),
+			path.join(localAppData, "Programs", "Antigravity", "agy.exe"),
+			path.join(localAppData, "Programs", "Antigravity", "bin", "agy.cmd"),
+			path.join(programFiles, "Antigravity", "agy.exe"),
+			path.join(appData, "npm", "agy.cmd"),
 			path.join(os.homedir(), ".local", "bin", "agy.exe"),
 		];
 		for (const candidate of winCandidates) {
@@ -208,12 +236,8 @@ function resolveAgyBinary(configuredPath: string): string {
 		return "agy.exe";
 	}
 
-	const unixCandidates = [
-		"/opt/homebrew/bin/agy",
-		"/usr/local/bin/agy",
-		path.join(os.homedir(), ".local/bin/agy"),
-	];
-	for (const candidate of unixCandidates) {
+	for (const dir of getExtraUnixDirs()) {
+		const candidate = path.join(dir, "agy");
 		if (fs.existsSync(candidate)) return candidate;
 	}
 
@@ -224,19 +248,63 @@ function needsWindowsShell(binary: string): boolean {
 	return process.platform === "win32" && /\.(cmd|bat)$/i.test(binary);
 }
 
+function escapeWinCmdArg(arg: string): string {
+	const singleLine = arg.replace(/\r?\n/g, " ");
+	return `"${singleLine.replace(/"/g, '""').replace(/%/g, "%%")}"`;
+}
+
+function spawnAgyProcess(
+	binary: string,
+	args: string[],
+	cwd: string,
+	env: NodeJS.ProcessEnv
+): ChildProcess {
+	const { spawn } = require("child_process");
+	if (needsWindowsShell(binary)) {
+		const cmdLine = [escapeWinCmdArg(binary), ...args.map(escapeWinCmdArg)].join(" ");
+		return spawn(cmdLine, [], {
+			cwd,
+			env,
+			stdio: ["ignore", "pipe", "pipe"],
+			shell: true,
+		});
+	}
+	return spawn(binary, args, {
+		cwd,
+		env,
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+}
+
+function killProcessTree(child: ChildProcess | null) {
+	if (!child) return;
+	try {
+		if (process.platform === "win32" && child.pid) {
+			const { execFile } = require("child_process");
+			execFile("taskkill", ["/pid", String(child.pid), "/T", "/F"], () => {});
+		} else {
+			child.kill("SIGTERM");
+		}
+	} catch {
+		// Ignora se già terminato
+	}
+}
+
 function getShellEnv(): NodeJS.ProcessEnv {
 	if (process.platform === "win32") {
 		return { ...process.env, NO_COLOR: "1" };
 	}
+	const extraPath = getExtraUnixDirs().join(":");
 	return {
 		...process.env,
 		NO_COLOR: "1",
-		PATH: `/opt/homebrew/bin:/usr/local/bin:${process.env.PATH ?? ""}`,
+		PATH: `${extraPath}:${process.env.PATH ?? ""}`,
 	};
 }
 
 export default class AntigravityChatPlugin extends Plugin {
 	settings: AntigravitySettings;
+	private saveQueue: Promise<void> = Promise.resolve();
 
 	async onload() {
 		await this.loadSettings();
@@ -323,6 +391,14 @@ export default class AntigravityChatPlugin extends Plugin {
 		this.addSettingTab(new AntigravitySettingTab(this.app, this));
 	}
 
+	onunload() {
+		for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_ANTIGRAVITY)) {
+			if (leaf.view instanceof AntigravityChatView) {
+				leaf.view.abortRunningProcess();
+			}
+		}
+	}
+
 	async activateView(): Promise<AntigravityChatView | null> {
 		const { workspace } = this.app;
 		let leaf: WorkspaceLeaf | null =
@@ -392,8 +468,11 @@ export default class AntigravityChatPlugin extends Plugin {
 		};
 	}
 
-	async saveSettings() {
-		await this.saveData(this.settings);
+	saveSettings(): Promise<void> {
+		this.saveQueue = this.saveQueue
+			.then(() => this.saveData(this.settings))
+			.catch(() => {});
+		return this.saveQueue;
 	}
 }
 
@@ -414,8 +493,6 @@ class AntigravityChatView extends ItemView {
 	private mentionMatches: TFile[] = [];
 	private mentionSelectedIndex = 0;
 	private resetUiCallback: (() => void) | null = null;
-	private loadSessionCallback: ((session: ChatSessionRecord) => Promise<void>) | null =
-		null;
 
 	private lastActiveFile: TFile | null = null;
 	private lastSelectionText = "";
@@ -437,6 +514,15 @@ class AntigravityChatView extends ItemView {
 		return "bot";
 	}
 
+	public abortRunningProcess() {
+		this.turnCounter++;
+		if (this.activeProcess) {
+			this.isAborted = true;
+			killProcessTree(this.activeProcess);
+			this.activeProcess = null;
+		}
+	}
+
 	public prefillPrompt(text: string, focus = true) {
 		this.syncActiveFileState();
 		if (!this.textareaEl) return;
@@ -453,12 +539,7 @@ class AntigravityChatView extends ItemView {
 	}
 
 	public async resetConversation() {
-		this.turnCounter++;
-		if (this.activeProcess) {
-			this.isAborted = true;
-			this.activeProcess.kill();
-			this.activeProcess = null;
-		}
+		this.abortRunningProcess();
 		this.currentSessionId = null;
 		this.conversationId = null;
 		this.plugin.settings.activeSessionId = "";
@@ -499,14 +580,20 @@ class AntigravityChatView extends ItemView {
 		firstPromptForTitle: string,
 		record: ChatMessageRecord
 	) {
+		const safeRecord: ChatMessageRecord = {
+			...record,
+			text:
+				record.text.length > MAX_STORED_MESSAGE_CHARS
+					? `${record.text.slice(0, MAX_STORED_MESSAGE_CHARS)}\n…`
+					: record.text,
+		};
 		const session = this.getOrCreateSession(firstPromptForTitle);
 		session.conversationId = this.conversationId;
 		session.updatedAt = Date.now();
-		session.messages.push(record);
+		session.messages.push(safeRecord);
 		if (session.messages.length > MAX_MESSAGES_PER_SESSION) {
 			session.messages = session.messages.slice(-MAX_MESSAGES_PER_SESSION);
 		}
-		// Porta in cima la sessione attiva
 		this.plugin.settings.sessions = [
 			session,
 			...this.plugin.settings.sessions.filter((s) => s.id !== session.id),
@@ -636,12 +723,7 @@ class AntigravityChatView extends ItemView {
 		};
 
 		const renderStoredSession = async (session: ChatSessionRecord) => {
-			this.turnCounter++;
-			if (this.activeProcess) {
-				this.isAborted = true;
-				this.activeProcess.kill();
-				this.activeProcess = null;
-			}
+			this.abortRunningProcess();
 			this.currentSessionId = session.id;
 			this.conversationId = session.conversationId;
 			this.plugin.settings.activeSessionId = session.id;
@@ -704,7 +786,6 @@ class AntigravityChatView extends ItemView {
 			}
 			scrollToBottom(true);
 		};
-		this.loadSessionCallback = renderStoredSession;
 
 		const renderHistoryMenu = () => {
 			historyMenu.empty();
@@ -982,7 +1063,8 @@ class AntigravityChatView extends ItemView {
 		};
 
 		this.registerEvent(
-			this.app.workspace.on("active-leaf-change", () => {
+			this.app.workspace.on("active-leaf-change", (leaf) => {
+				if (leaf && leaf.view instanceof AntigravityChatView) return;
 				this.syncActiveFileState();
 			})
 		);
@@ -1009,10 +1091,7 @@ class AntigravityChatView extends ItemView {
 
 		const triggerSend = () => {
 			if (this.activeProcess) {
-				this.turnCounter++;
-				this.isAborted = true;
-				this.activeProcess.kill();
-				this.activeProcess = null;
+				this.abortRunningProcess();
 				return;
 			}
 			const prompt = textarea.value.trim();
@@ -1075,9 +1154,6 @@ class AntigravityChatView extends ItemView {
 					this.lastSelectionText = "";
 				}
 				this.lastActiveFile = activeFile;
-			} else {
-				this.lastActiveFile = null;
-				this.lastSelectionText = "";
 			}
 		}
 		this.updateContextChip();
@@ -1174,12 +1250,7 @@ class AntigravityChatView extends ItemView {
 	}
 
 	async onClose() {
-		this.turnCounter++;
-		if (this.activeProcess) {
-			this.isAborted = true;
-			this.activeProcess.kill();
-			this.activeProcess = null;
-		}
+		this.abortRunningProcess();
 		this.sessionComponent.unload();
 	}
 
@@ -1387,11 +1458,12 @@ class AntigravityChatView extends ItemView {
 			return;
 		}
 
+		this.syncActiveFileState();
+
 		const currentTurn = ++this.turnCounter;
 		const emptyState = messagesEl.querySelector(".ag-empty-state");
 		if (emptyState) emptyState.remove();
 
-		const { spawn } = require("child_process");
 		const vaultPath = adapter.getBasePath();
 		const targetFile = this.lastActiveFile;
 		const mode = this.plugin.settings.defaultMode;
@@ -1416,7 +1488,9 @@ class AntigravityChatView extends ItemView {
 		const botBubble = botWrap.createDiv({ cls: "ag-msg-bot" });
 		this.renderThinkingState(botBubble, "Elaborazione");
 
+		let streamPreviewEl: HTMLDivElement | null = null;
 		let liveStepEl: HTMLDivElement | null = null;
+
 		const setLiveStep = (label: string) => {
 			if (!liveStepEl) {
 				liveStepEl = botWrap.createDiv({ cls: "ag-live-step" });
@@ -1462,12 +1536,7 @@ class AntigravityChatView extends ItemView {
 
 		let child: ChildProcess;
 		try {
-			child = spawn(binary, args, {
-				cwd: vaultPath,
-				env: getShellEnv(),
-				stdio: ["ignore", "pipe", "pipe"],
-				shell: needsWindowsShell(binary),
-			});
+			child = spawnAgyProcess(binary, args, vaultPath, getShellEnv());
 		} catch (err: any) {
 			const msg = `Impossibile avviare Antigravity CLI: ${err.message}`;
 			botBubble.empty();
@@ -1483,13 +1552,14 @@ class AntigravityChatView extends ItemView {
 		const killTimer = window.setTimeout(() => {
 			if (this.activeProcess === child) {
 				this.isAborted = true;
-				child.kill();
+				killProcessTree(child);
 				new Notice("Timeout raggiunto (10 min): esecuzione interrotta.");
 			}
 		}, PROCESS_TIMEOUT_MS);
 
 		let lineBuffer = "";
 		let streamedText = "";
+		let activeResponseStepIndex: number | null = null;
 		let finalResultText = "";
 		let errorText = "";
 		let stderrBuf = "";
@@ -1518,19 +1588,35 @@ class AntigravityChatView extends ItemView {
 				if (eventName === "step_update" && obj.step_update) {
 					const step = obj.step_update;
 					const stepType = String(step.step_type || "");
+					const stepIndex =
+						typeof step.step_index === "number" ? step.step_index : null;
 
 					if (stepType === "agent_response") {
 						clearLiveStep();
+						if (
+							stepIndex !== null &&
+							activeResponseStepIndex !== null &&
+							stepIndex !== activeResponseStepIndex
+						) {
+							streamedText = "";
+						}
+						if (stepIndex !== null) {
+							activeResponseStepIndex = stepIndex;
+						}
+
 						if (typeof step.text_delta === "string" && step.text_delta.length > 0) {
-							if (!streamedText) {
+							if (!streamPreviewEl) {
 								botBubble.empty();
+								streamPreviewEl = botBubble.createDiv({
+									cls: "ag-streaming-preview",
+								});
 							}
 							streamedText += step.text_delta;
-							botBubble.setText(streamedText);
+							streamPreviewEl.setText(streamedText);
 							scrollToBottom(false);
 						}
 					} else if (stepType && stepType !== "user_input") {
-						if (!streamedText) {
+						if (!streamPreviewEl) {
 							this.renderThinkingState(botBubble, `Operazione (${stepType})`);
 						} else {
 							setLiveStep(`In corso: ${stepType}...`);
@@ -1609,6 +1695,7 @@ class AntigravityChatView extends ItemView {
 
 			if (replyText) {
 				botBubble.empty();
+				streamPreviewEl = null;
 				await MarkdownRenderer.render(
 					this.app,
 					replyText,
@@ -1750,6 +1837,10 @@ class AntigravitySettingTab extends PluginSettingTab {
 	display(): void {
 		const { containerEl } = this;
 		containerEl.empty();
+
+		new Setting(containerEl)
+			.setName("Antigravity CLI")
+			.setHeading();
 
 		new Setting(containerEl)
 			.setName("Percorso Antigravity CLI")

@@ -5,7 +5,7 @@ A lightweight, native-feeling Gemini sidebar agent for **Obsidian Desktop** powe
 ## Features
 
 - **Direct Vault Operations (`Auto`, `Edit`, `Plan`):** Read, search, create, reorganize, and edit Markdown notes, `.canvas` boards, and binary files (PDF, images, DOCX, XLSX) directly inside your vault.
-- **Multi-File Diff & 1-Click Rollback:** Automatically snapshots modified/created/deleted text and binary files on each turn, displaying clickable file badges and a **Ripristina** rollback button.
+- **Multi-File Diff & 1-Click Rollback:** Automatically snapshots modified, created, and deleted text and binary files on each turn, displaying clickable file badges and a **Ripristina** rollback button.
 - **Persistent Chat History:** Saves recent conversations and resumes CLI context across Obsidian restarts.
 - **Rich Context & Media:**
   - Active file & text selection chip (`· sel`).
@@ -18,6 +18,12 @@ A lightweight, native-feeling Gemini sidebar agent for **Obsidian Desktop** powe
 
 - **Obsidian Desktop** (`v1.5.0` or higher — macOS, Windows, or Linux).
 - **Antigravity CLI (`agy`)** installed and authenticated on your system.
+
+## Privacy, Network & Security Disclosure
+
+- **Desktop Only:** This plugin spawns the local `agy` binary on your machine and therefore works exclusively on Obsidian Desktop.
+- **Network Usage:** Prompts, selected text, and referenced vault files are sent to Google Gemini services through your locally authenticated Antigravity CLI session. No third-party servers or analytics are used by this plugin.
+- **Local File Access:** In `Edit` and `Auto` modes, the agent modifies files directly inside your vault directory. Use `Plan` mode for read-only queries, keep the safety guard enabled if you do not use Git backups, or use the per-turn **Ripristina** button to revert file changes.
 
 ## Installation via BRAT
 
