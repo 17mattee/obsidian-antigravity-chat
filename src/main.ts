@@ -70,6 +70,16 @@ interface PathModuleLike {
 	join(...paths: string[]): string;
 }
 
+interface NodeProcessLike {
+	platform?: string;
+	env?: Record<string, string | undefined>;
+}
+
+function getNodeProcess(): NodeProcessLike {
+	const g = globalThis as unknown as { process?: NodeProcessLike };
+	return g.process ?? {};
+}
+
 const cpMod = childProcessRaw as unknown as ChildProcessModuleLike;
 const fsMod = fsRaw as unknown as FsModuleLike;
 const osMod = osRaw as unknown as OsModuleLike;
@@ -346,12 +356,14 @@ function resolveAgyBinary(configuredPath: string): string {
 		return configuredPath.trim();
 	}
 
-	if (process.platform === "win32") {
-		const envObj = process.env as Record<string, string | undefined>;
+	const proc = getNodeProcess();
+	const envObj = proc.env ?? {};
+
+	if (proc.platform === "win32") {
 		const localAppData = envObj.LOCALAPPDATA ?? "";
 		const appData = envObj.APPDATA ?? "";
 		const programFiles = envObj.ProgramFiles ?? "C:\\Program Files";
-		const winCandidates = [
+		const winCandidates: string[] = [
 			pathMod.join(localAppData, "Programs", "Antigravity", "agy.exe"),
 			pathMod.join(localAppData, "Programs", "Antigravity", "bin", "agy.cmd"),
 			pathMod.join(programFiles, "Antigravity", "agy.exe"),
@@ -373,7 +385,7 @@ function resolveAgyBinary(configuredPath: string): string {
 }
 
 function needsWindowsShell(binary: string): boolean {
-	return process.platform === "win32" && /\.(cmd|bat)$/i.test(binary);
+	return getNodeProcess().platform === "win32" && /\.(cmd|bat)$/i.test(binary);
 }
 
 function escapeWinCmdArg(arg: string): string {
@@ -406,7 +418,7 @@ function spawnAgyProcess(
 function killProcessTree(child: TypedChildProcess | null) {
 	if (!child) return;
 	try {
-		if (process.platform === "win32" && child.pid) {
+		if (getNodeProcess().platform === "win32" && child.pid) {
 			cpMod.execFile("taskkill", ["/pid", String(child.pid), "/T", "/F"], () => {});
 		} else {
 			child.kill("SIGTERM");
@@ -417,9 +429,10 @@ function killProcessTree(child: TypedChildProcess | null) {
 }
 
 function getShellEnv(): Record<string, string | undefined> {
-	const envObj = process.env as Record<string, string | undefined>;
+	const proc = getNodeProcess();
+	const envObj = proc.env ?? {};
 	const baseEnv: Record<string, string | undefined> = { ...envObj, NO_COLOR: "1" };
-	if (process.platform === "win32") {
+	if (proc.platform === "win32") {
 		return baseEnv;
 	}
 	const extraPath = getExtraUnixDirs().join(":");
