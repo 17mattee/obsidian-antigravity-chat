@@ -1,3 +1,4 @@
+import path from "path";
 import esbuild from "esbuild";
 import process from "process";
 import builtins from "builtin-modules";
@@ -24,7 +25,7 @@ const context = await esbuild.context({
   logLevel: "info",
   sourcemap: prod ? false : "inline",
   treeShaking: true,
-  outfile: path.join(vaultPluginDir, "main.js"),
+  outfile: process.env.BUILD_OUT_DIR ? path.join(process.env.BUILD_OUT_DIR, "main.js") : path.join(vaultPluginDir, "main.js"),
 });
 
 if (prod) {

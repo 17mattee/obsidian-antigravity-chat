@@ -15,6 +15,7 @@
 
 /* Header */
 .ag-header {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -59,6 +60,89 @@
   align-items: center;
   gap: 4px;
   flex-shrink: 0;
+}
+
+/* Popover cronologia sessioni */
+.ag-history-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  width: min(280px, 100%);
+  max-height: 260px;
+  overflow-y: auto;
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 8px;
+  box-shadow: var(--shadow-s);
+  padding: 4px;
+  z-index: 60;
+  display: none;
+}
+
+.ag-history-menu.is-open {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ag-history-empty {
+  padding: 10px 8px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-faint);
+}
+
+.ag-history-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 7px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.ag-history-row:hover,
+.ag-history-row.is-active {
+  background: var(--background-modifier-hover);
+}
+
+.ag-history-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.ag-history-title {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-normal);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ag-history-meta {
+  font-size: 10.5px;
+  color: var(--text-faint);
+}
+
+.ag-history-del {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 4px;
+  border: none;
+  background: transparent;
+  color: var(--text-faint);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.ag-history-del:hover {
+  background: var(--background-modifier-border);
+  color: var(--text-error);
 }
 
 /* Selettori minimali personalizzati */
@@ -617,6 +701,24 @@
   background: var(--background-modifier-hover);
   color: var(--text-normal);
   border: 1px solid var(--background-modifier-border);
+}
+
+/* Pannello diagnostica nelle impostazioni */
+.ag-diag-box {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+  font-size: 12.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  color: var(--text-normal);
+}
+
+.ag-diag-box.is-error {
+  border-color: rgba(255, 80, 80, 0.35);
+  color: var(--text-error);
 }
 
 /* Responsive breakpoint per sidebar stretta (<= 330px) */

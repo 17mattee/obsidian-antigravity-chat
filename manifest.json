@@ -1,7 +1,7 @@
 {
   "id": "antigravity-gemini-chat",
   "name": "Antigravity Gemini Chat",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "minAppVersion": "1.5.0",
   "description": "Agente Gemini integrato in Obsidian per operare direttamente su file Markdown, Canvas e binari del vault.",
   "author": "Matteo",
