@@ -76,8 +76,8 @@ interface NodeProcessLike {
 }
 
 function getNodeProcess(): NodeProcessLike {
-	const g = globalThis as unknown as { process?: NodeProcessLike };
-	return g.process ?? {};
+	const w = window as unknown as { process?: NodeProcessLike };
+	return w.process ?? {};
 }
 
 const cpMod = childProcessRaw as unknown as ChildProcessModuleLike;
@@ -1315,6 +1315,9 @@ class AntigravityChatView extends ItemView {
 	private syncActiveFileState() {
 		const mdView = this.app.workspace.getActiveViewOfType(MarkdownView);
 		if (mdView && mdView.file) {
+			if (this.lastActiveFile?.path !== mdView.file.path) {
+				this.lastSelectionText = "";
+			}
 			this.lastActiveFile = mdView.file;
 			this.lastSelectionText = mdView.editor.getSelection().trim();
 		} else {
@@ -1324,6 +1327,9 @@ class AntigravityChatView extends ItemView {
 					this.lastSelectionText = "";
 				}
 				this.lastActiveFile = activeFile;
+			} else {
+				this.lastActiveFile = null;
+				this.lastSelectionText = "";
 			}
 		}
 		this.updateContextChip();
@@ -1565,8 +1571,8 @@ class AntigravityChatView extends ItemView {
 						restoredCount++;
 					}
 				}
-			} catch {
-				// Continua con gli altri file
+			} catch (rbErr: unknown) {
+				console.warn("Antigravity rollback warning:", rbErr);
 			} finally {
 				ch.previousText = null;
 				ch.previousBinary = null;
@@ -1724,7 +1730,7 @@ class AntigravityChatView extends ItemView {
 			const msg = `Impossibile avviare Antigravity CLI: ${errMsg}`;
 			this.renderCliError(botBubble, msg);
 			await this.appendMessageToSession(userPrompt, { role: "error", text: msg });
-			this.resetButton(actionBtn);
+			this.resetButton(actionBtn, child);
 			return;
 		}
 
@@ -1851,7 +1857,7 @@ class AntigravityChatView extends ItemView {
 			const msg = `CLI non trovata (${binary}): verifica nelle impostazioni che Antigravity CLI sia installata.`;
 			this.renderCliError(botBubble, msg);
 			void this.appendMessageToSession(userPrompt, { role: "error", text: msg });
-			this.resetButton(actionBtn);
+			this.resetButton(actionBtn, child);
 		});
 
 		child.on("close", (code: number | null) => {
@@ -1866,7 +1872,7 @@ class AntigravityChatView extends ItemView {
 					handleNdjsonLine(lineBuffer);
 				}
 				clearLiveStep();
-				this.resetButton(actionBtn);
+				this.resetButton(actionBtn, child);
 
 				if (this.isAborted) {
 					beforeSnapshot = null;
@@ -2085,12 +2091,16 @@ class AntigravityChatView extends ItemView {
 		settingsBtn.onclick = () => this.openPluginSettings();
 	}
 
-	private resetButton(actionBtn: HTMLButtonElement) {
-		this.activeProcess = null;
-		actionBtn.removeClass("is-stop");
-		actionBtn.addClass("mod-cta");
-		actionBtn.title = "Invia (Invio)";
-		setIcon(actionBtn, "arrow-up");
+	private resetButton(actionBtn: HTMLButtonElement, expectedChild?: TypedChildProcess) {
+		if (!expectedChild || this.activeProcess === expectedChild) {
+			this.activeProcess = null;
+		}
+		if (!this.activeProcess) {
+			actionBtn.removeClass("is-stop");
+			actionBtn.addClass("mod-cta");
+			actionBtn.title = "Invia (Invio)";
+			setIcon(actionBtn, "arrow-up");
+		}
 	}
 }
 
