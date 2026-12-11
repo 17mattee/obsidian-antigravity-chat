@@ -35,7 +35,7 @@
   background: var(--background-secondary);
   border: 1px solid var(--background-modifier-border);
   color: var(--text-normal);
-  max-width: 130px;
+  max-width: 125px;
 }
 
 .ag-select-subtle {
@@ -84,6 +84,7 @@
   color: var(--text-faint);
   font-size: 12.5px;
   line-height: 1.5;
+  white-space: pre-line;
   user-select: none;
 }
 
@@ -134,29 +135,36 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   font-size: 11px;
   color: var(--text-faint);
-  opacity: 0;
-  transition: opacity 0.15s ease;
+  opacity: 0.75;
 }
 
-.ag-msg-bot-wrap:hover .ag-msg-meta {
-  opacity: 1;
+.ag-meta-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
 }
 
-.ag-copy-btn {
+.ag-mini-btn {
   background: transparent;
-  border: none;
+  border: 1px solid transparent;
   color: var(--text-muted);
   font-size: 11px;
-  padding: 2px 6px;
+  padding: 1px 6px;
   border-radius: 4px;
   cursor: pointer;
 }
 
-.ag-copy-btn:hover {
+.ag-mini-btn:hover {
   background: var(--background-modifier-hover);
   color: var(--text-normal);
+}
+
+.ag-mini-btn-warn {
+  border-color: var(--background-modifier-border);
+  color: var(--text-accent);
 }
 
 .ag-msg-error {
@@ -269,7 +277,7 @@
 .ag-context-chip {
   display: inline-flex;
   align-items: center;
-  max-width: 110px;
+  max-width: 115px;
   padding: 2px 7px;
   border-radius: 999px;
   font-size: 11px;

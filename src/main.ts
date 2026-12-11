@@ -16,6 +16,8 @@ import {
 import type { ChildProcess } from "child_process";
 
 const VIEW_TYPE_ANTIGRAVITY = "antigravity-chat-view";
+const PROCESS_TIMEOUT_MS = 180_000;
+
 type AgentMode = "plan" | "accept-edits" | "auto";
 type EffortLevel = "low" | "medium" | "high" | "xhigh";
 
@@ -24,12 +26,10 @@ interface ModelOption {
 	label: string;
 }
 
-const FALLBACK_MODELS: ModelOption[] = [
-	{ id: "gemini-4-hydrogen-low", label: "Hydrogen Low" },
-	{ id: "gemini-4-hydrogen-medium", label: "Hydrogen Medium" },
-	{ id: "gemini-4-hydrogen-high", label: "Hydrogen High" },
-	{ id: "gemini-4-hydrogen-xhigh", label: "Hydrogen XHigh" },
-];
+const DEFAULT_MODEL_OPTION: ModelOption = {
+	id: "",
+	label: "Default",
+};
 
 interface AntigravitySettings {
 	binaryPath: string;
@@ -37,15 +37,24 @@ interface AntigravitySettings {
 	selectedModel: string;
 	effortLevel: EffortLevel;
 	includeActiveNote: boolean;
+	vaultSafetyGuard: boolean;
 }
 
 const DEFAULT_SETTINGS: AntigravitySettings = {
 	binaryPath: "",
 	defaultMode: "plan",
-	selectedModel: "gemini-4-hydrogen-medium",
+	selectedModel: "",
 	effortLevel: "low",
 	includeActiveNote: true,
+	vaultSafetyGuard: true,
 };
+
+const VAULT_SAFETY_RULES = [
+	"Regole di sicurezza Obsidian (vincolanti):",
+	"- Non leggere, modificare o eliminare mai file nella cartella .obsidian/.",
+	"- Non rinominare né eliminare file .md esistenti (romperebbe i wikilink).",
+	"- Quando modifichi una nota, mantieni intatti frontmatter YAML (---) e formule LaTeX ($...$, $$...$$).",
+].join("\n");
 
 function stripAnsi(text: string): string {
 	return text.replace(/\x1B\[[0-9;]*[a-zA-Z]/g, "");
@@ -94,6 +103,24 @@ function getShellEnv(): NodeJS.ProcessEnv {
 	};
 }
 
+function extractTextFromEvent(obj: any): string {
+	if (!obj || typeof obj !== "object") return "";
+	if (typeof obj.response === "string") return obj.response;
+	if (typeof obj.result === "string") return obj.result;
+	if (typeof obj.delta === "string") return obj.delta;
+	if (typeof obj.text === "string") return obj.text;
+	if (typeof obj.content === "string") return obj.content;
+	if (Array.isArray(obj.content)) {
+		return obj.content
+			.map((part: any) => (typeof part?.text === "string" ? part.text : ""))
+			.join("");
+	}
+	if (obj.message && typeof obj.message === "object") {
+		return extractTextFromEvent(obj.message);
+	}
+	return "";
+}
+
 export default class AntigravityChatPlugin extends Plugin {
 	settings: AntigravitySettings;
 
@@ -116,10 +143,6 @@ export default class AntigravityChatPlugin extends Plugin {
 		});
 
 		this.addSettingTab(new AntigravitySettingTab(this.app, this));
-
-		this.app.workspace.onLayoutReady(() => {
-			this.activateView();
-		});
 	}
 
 	async activateView() {
@@ -153,12 +176,17 @@ class AntigravityChatView extends ItemView {
 	plugin: AntigravityChatPlugin;
 	private conversationId: string | null = null;
 	private activeProcess: ChildProcess | null = null;
+	private isAborted = false;
 	private sessionComponent: Component = new Component();
 	private contextChipEl: HTMLButtonElement | null = null;
 	private modelSelectEl: HTMLSelectElement | null = null;
 	private mentionMenuEl: HTMLDivElement | null = null;
 	private mentionMatches: TFile[] = [];
 	private mentionSelectedIndex = 0;
+
+	// Stato persistente dell'ultimo editor Markdown attivo (non si perde cliccando la chat)
+	private lastMarkdownFile: TFile | null = null;
+	private lastSelectionText = "";
 
 	constructor(leaf: WorkspaceLeaf, plugin: AntigravityChatPlugin) {
 		super(leaf);
@@ -182,6 +210,9 @@ class AntigravityChatView extends ItemView {
 		const container = this.containerEl.children[1];
 		container.empty();
 		container.addClass("ag-chat-container");
+
+		// Inizializza riferimento al file corrente
+		this.syncActiveMarkdownState();
 
 		// Header
 		const header = container.createDiv({ cls: "ag-header" });
@@ -227,14 +258,15 @@ class AntigravityChatView extends ItemView {
 				evt.preventDefault();
 				const href = link.getAttribute("data-href") || link.getAttribute("href");
 				if (href) {
-					const activePath = this.app.workspace.getActiveFile()?.path ?? "";
-					this.app.workspace.openLinkText(href, activePath, false);
+					const sourcePath = this.lastMarkdownFile?.path ?? "";
+					this.app.workspace.openLinkText(href, sourcePath, false);
 				}
 			}
 		});
 
 		newChatBtn.onclick = () => {
 			if (this.activeProcess) {
+				this.isAborted = true;
 				this.activeProcess.kill();
 				this.activeProcess = null;
 			}
@@ -332,7 +364,7 @@ class AntigravityChatView extends ItemView {
 		const footer = composer.createDiv({ cls: "ag-composer-footer" });
 		const footerLeft = footer.createDiv({ cls: "ag-footer-left" });
 
-		// Chip nota attiva
+		// Chip nota attiva / selezione
 		const chip = footerLeft.createEl("button", { cls: "ag-context-chip" });
 		chip.type = "button";
 		this.contextChipEl = chip;
@@ -350,7 +382,7 @@ class AntigravityChatView extends ItemView {
 		});
 		modelSelect.title = "Modello Gemini";
 		this.modelSelectEl = modelSelect;
-		this.populateModels(FALLBACK_MODELS);
+		this.populateModels([DEFAULT_MODEL_OPTION]);
 		this.loadAvailableModels();
 
 		modelSelect.onchange = async () => {
@@ -358,11 +390,11 @@ class AntigravityChatView extends ItemView {
 			await this.plugin.saveSettings();
 		};
 
-		// Selettore effort (velocità / profondità ragionamento)
+		// Selettore effort
 		const effortSelect = footerLeft.createEl("select", {
 			cls: "ag-select ag-select-subtle",
 		});
-		effortSelect.title = "Effort (Low = più veloce, High = più approfondito)";
+		effortSelect.title = "Effort (Fast = risposta rapida, High = ragionamento profondo)";
 		const efforts: Array<{ value: EffortLevel; label: string }> = [
 			{ value: "low", label: "Fast" },
 			{ value: "medium", label: "Med" },
@@ -378,12 +410,25 @@ class AntigravityChatView extends ItemView {
 			await this.plugin.saveSettings();
 		};
 
+		// Listener eventi workspace e selezione editor
 		this.registerEvent(
-			this.app.workspace.on("active-leaf-change", () => this.updateContextChip())
+			this.app.workspace.on("active-leaf-change", () => {
+				this.syncActiveMarkdownState();
+			})
 		);
 		this.registerEvent(
-			this.app.workspace.on("file-open", () => this.updateContextChip())
+			this.app.workspace.on("file-open", () => {
+				this.syncActiveMarkdownState();
+			})
 		);
+		this.registerDomEvent(document, "selectionchange", () => {
+			const mdView = this.app.workspace.getActiveViewOfType(MarkdownView);
+			if (mdView && mdView.file) {
+				this.lastMarkdownFile = mdView.file;
+				this.lastSelectionText = mdView.editor.getSelection().trim();
+				this.updateContextChip();
+			}
+		});
 
 		const actionBtn = footer.createEl("button", {
 			cls: "ag-send-btn mod-cta",
@@ -393,6 +438,7 @@ class AntigravityChatView extends ItemView {
 
 		const triggerSend = () => {
 			if (this.activeProcess) {
+				this.isAborted = true;
 				this.activeProcess.kill();
 				this.activeProcess = null;
 				return;
@@ -408,6 +454,8 @@ class AntigravityChatView extends ItemView {
 		actionBtn.onclick = triggerSend;
 
 		textarea.addEventListener("keydown", (e: KeyboardEvent) => {
+			if (e.isComposing) return;
+
 			if (mentionMenu.hasClass("is-open") && this.mentionMatches.length > 0) {
 				if (e.key === "ArrowDown") {
 					e.preventDefault();
@@ -441,6 +489,26 @@ class AntigravityChatView extends ItemView {
 				triggerSend();
 			}
 		});
+	}
+
+	private syncActiveMarkdownState() {
+		const mdView = this.app.workspace.getActiveViewOfType(MarkdownView);
+		if (mdView && mdView.file) {
+			this.lastMarkdownFile = mdView.file;
+			this.lastSelectionText = mdView.editor.getSelection().trim();
+		} else {
+			const activeFile = this.app.workspace.getActiveFile();
+			if (activeFile && activeFile.extension === "md") {
+				if (this.lastMarkdownFile?.path !== activeFile.path) {
+					this.lastSelectionText = "";
+				}
+				this.lastMarkdownFile = activeFile;
+			} else if (!activeFile) {
+				this.lastMarkdownFile = null;
+				this.lastSelectionText = "";
+			}
+		}
+		this.updateContextChip();
 	}
 
 	private highlightMentionItem() {
@@ -478,7 +546,7 @@ class AntigravityChatView extends ItemView {
 			{ env: getShellEnv(), timeout: 5000 },
 			(err: Error | null, stdout: string) => {
 				if (err || !stdout) return;
-				const parsed: ModelOption[] = [];
+				const parsed: ModelOption[] = [DEFAULT_MODEL_OPTION];
 				for (const rawLine of stripAnsi(stdout).split("\n")) {
 					const line = rawLine.trim();
 					if (!line) continue;
@@ -489,61 +557,64 @@ class AntigravityChatView extends ItemView {
 						parsed.push({ id, label });
 					}
 				}
-				if (parsed.length > 0) {
+				if (parsed.length > 1) {
 					this.populateModels(parsed);
 				}
 			}
 		);
 	}
 
-	private getSelectedText(): string {
-		const mdView = this.app.workspace.getActiveViewOfType(MarkdownView);
-		if (!mdView) return "";
-		return mdView.editor.getSelection().trim();
-	}
-
 	private updateContextChip() {
 		if (!this.contextChipEl) return;
-		const activeFile: TFile | null = this.app.workspace.getActiveFile();
-		const enabled = this.plugin.settings.includeActiveNote && Boolean(activeFile);
+		const file = this.lastMarkdownFile;
+		const enabled = this.plugin.settings.includeActiveNote && Boolean(file);
 
 		this.contextChipEl.toggleClass("is-active", enabled);
-		if (!activeFile) {
+		if (!file) {
 			this.contextChipEl.setText("Nessuna nota");
 			this.contextChipEl.title = "Apri una nota per includerla nel contesto";
 		} else if (this.plugin.settings.includeActiveNote) {
-			this.contextChipEl.setText(`@ ${activeFile.basename}`);
-			this.contextChipEl.title = `Nota inclusa: ${activeFile.path}`;
+			const suffix = this.lastSelectionText ? " (sel)" : "";
+			this.contextChipEl.setText(`@ ${file.basename}${suffix}`);
+			this.contextChipEl.title = this.lastSelectionText
+				? `Nota + selezione inclusa: ${file.path}`
+				: `Nota inclusa: ${file.path}`;
 		} else {
-			this.contextChipEl.setText(`${activeFile.basename} (off)`);
+			this.contextChipEl.setText(`${file.basename} (off)`);
 			this.contextChipEl.title = "Clicca per includere la nota attiva";
 		}
 	}
 
 	async onClose() {
 		if (this.activeProcess) {
+			this.isAborted = true;
 			this.activeProcess.kill();
 			this.activeProcess = null;
 		}
 		this.sessionComponent.unload();
 	}
 
-	private buildPromptWithContext(userPrompt: string, activeFile: TFile | null): string {
+	private buildPromptWithContext(userPrompt: string, targetFile: TFile | null): string {
 		const parts: string[] = [];
-		const selection = this.getSelectedText();
 
-		if (this.plugin.settings.includeActiveNote && activeFile) {
-			parts.push(`Nota attiva in Obsidian: "${activeFile.path}".`);
-			if (selection) {
-				parts.push(`Testo selezionato dall'utente:\n"""\n${selection}\n"""`);
+		if (this.plugin.settings.vaultSafetyGuard) {
+			parts.push(VAULT_SAFETY_RULES);
+		}
+
+		if (this.plugin.settings.includeActiveNote && targetFile) {
+			parts.push(`Nota attiva in Obsidian: "${targetFile.path}".`);
+			if (this.lastSelectionText) {
+				parts.push(
+					`Testo selezionato dall'utente nella nota attiva:\n"""\n${this.lastSelectionText}\n"""`
+				);
 			}
 		}
 
-		parts.push(userPrompt);
+		parts.push(`Richiesta utente: ${userPrompt}`);
 		return parts.join("\n\n");
 	}
 
-	private sendMessage(
+	private async sendMessage(
 		userPrompt: string,
 		messagesEl: HTMLElement,
 		actionBtn: HTMLButtonElement
@@ -559,8 +630,20 @@ class AntigravityChatView extends ItemView {
 
 		const { spawn } = require("child_process");
 		const vaultPath = adapter.getBasePath();
-		const activeFile = this.app.workspace.getActiveFile();
-		const fullPrompt = this.buildPromptWithContext(userPrompt, activeFile);
+		const targetFile = this.lastMarkdownFile;
+		const mode = this.plugin.settings.defaultMode;
+
+		// Snapshot in memoria della nota attiva prima di eventuali modifiche
+		let backupContent: string | null = null;
+		if (targetFile && mode !== "plan") {
+			try {
+				backupContent = await this.app.vault.read(targetFile);
+			} catch {
+				backupContent = null;
+			}
+		}
+
+		const fullPrompt = this.buildPromptWithContext(userPrompt, targetFile);
 
 		const userBubble = messagesEl.createDiv({ cls: "ag-msg-user" });
 		userBubble.setText(userPrompt);
@@ -574,9 +657,7 @@ class AntigravityChatView extends ItemView {
 			"-p",
 			fullPrompt,
 			"--mode",
-			this.plugin.settings.defaultMode,
-			"--model",
-			this.plugin.settings.selectedModel,
+			mode,
 			"--effort",
 			this.plugin.settings.effortLevel,
 			"--dangerously-skip-permissions",
@@ -584,12 +665,17 @@ class AntigravityChatView extends ItemView {
 			"stream-json",
 		];
 
+		if (this.plugin.settings.selectedModel) {
+			args.push("--model", this.plugin.settings.selectedModel);
+		}
+
 		if (this.conversationId) {
 			args.push("--conversation", this.conversationId);
 		}
 
 		const binary = resolveAgyBinary(this.plugin.settings.binaryPath);
 		const startTime = Date.now();
+		this.isAborted = false;
 
 		actionBtn.setText("Stop");
 		actionBtn.removeClass("mod-cta");
@@ -611,6 +697,14 @@ class AntigravityChatView extends ItemView {
 
 		this.activeProcess = child;
 
+		const killTimer = window.setTimeout(() => {
+			if (this.activeProcess === child) {
+				this.isAborted = true;
+				child.kill();
+				new Notice("Timeout raggiunto (3 min): esecuzione interrotta.");
+			}
+		}, PROCESS_TIMEOUT_MS);
+
 		let lineBuffer = "";
 		let streamedText = "";
 		let finalResultText = "";
@@ -631,32 +725,32 @@ class AntigravityChatView extends ItemView {
 					errorText = String(obj.error);
 				}
 
-				// Aggiornamento stato tool call durante l'esecuzione
 				const eventType = String(obj.type || "");
 				if (eventType.includes("tool") || obj.tool_name || obj.tool) {
-					const toolName = obj.tool_name || obj.tool || "file";
+					const toolName = obj.tool_name || obj.tool || "vault";
 					if (!streamedText) {
-						botBubble.setText(`Analisi (${toolName})...`);
+						botBubble.setText(`Lettura/analisi (${toolName})...`);
 					}
 				}
 
-				// Testo incrementale se emesso in streaming
-				const delta =
-					typeof obj.delta === "string"
-						? obj.delta
-						: typeof obj.text === "string"
-							? obj.text
-							: "";
-				if (delta) {
-					streamedText += delta;
-					botBubble.removeClass("ag-msg-status");
-					botBubble.setText(streamedText);
-					messagesEl.scrollTop = messagesEl.scrollHeight;
-				}
-
-				// Risultato finale
-				if (typeof obj.response === "string" && obj.response.trim()) {
-					finalResultText = obj.response.trim();
+				// Risultato completo finale vs chunk incrementale
+				if (
+					typeof obj.response === "string" ||
+					typeof obj.result === "string" ||
+					eventType === "result"
+				) {
+					const full = extractTextFromEvent(obj).trim();
+					if (full) {
+						finalResultText = full;
+					}
+				} else {
+					const chunk = extractTextFromEvent(obj);
+					if (chunk) {
+						streamedText += chunk;
+						botBubble.removeClass("ag-msg-status");
+						botBubble.setText(streamedText);
+						messagesEl.scrollTop = messagesEl.scrollHeight;
+					}
 				}
 			} catch {
 				// Ignora righe non JSON
@@ -677,6 +771,7 @@ class AntigravityChatView extends ItemView {
 		});
 
 		child.on("error", (err: Error) => {
+			window.clearTimeout(killTimer);
 			botBubble.removeClass("ag-msg-status");
 			botBubble.addClass("ag-msg-error");
 			botBubble.setText(
@@ -686,11 +781,18 @@ class AntigravityChatView extends ItemView {
 		});
 
 		child.on("close", async (code: number | null) => {
+			window.clearTimeout(killTimer);
 			if (lineBuffer.trim()) {
 				handleNdjsonLine(lineBuffer);
 			}
 			this.resetButton(actionBtn);
 			botBubble.removeClass("ag-msg-status");
+
+			if (this.isAborted) {
+				botBubble.addClass("ag-msg-status");
+				botBubble.setText("Generazione interrotta.");
+				return;
+			}
 
 			const replyText = (finalResultText || streamedText).trim();
 			const elapsedSec = ((Date.now() - startTime) / 1000).toFixed(1);
@@ -701,14 +803,40 @@ class AntigravityChatView extends ItemView {
 					this.app,
 					replyText,
 					botBubble,
-					activeFile?.path ?? "",
+					targetFile?.path ?? "",
 					this.sessionComponent
 				);
 
 				const meta = botWrap.createDiv({ cls: "ag-msg-meta" });
 				meta.createSpan({ text: `${elapsedSec}s` });
-				const copyBtn = meta.createEl("button", {
-					cls: "ag-copy-btn",
+
+				const metaActions = meta.createDiv({ cls: "ag-meta-actions" });
+
+				// Se la nota attiva è stata modificata su disco, mostra pulsante di ripristino
+				if (targetFile && backupContent !== null) {
+					try {
+						const currentContent = await this.app.vault.read(targetFile);
+						if (currentContent !== backupContent) {
+							const restoreBtn = metaActions.createEl("button", {
+								cls: "ag-mini-btn ag-mini-btn-warn",
+								text: "Ripristina nota",
+							});
+							restoreBtn.type = "button";
+							const savedSnapshot = backupContent;
+							restoreBtn.onclick = async () => {
+								await this.app.vault.modify(targetFile, savedSnapshot);
+								restoreBtn.setText("Ripristinata");
+								restoreBtn.disabled = true;
+								new Notice(`Ripristinato: ${targetFile.basename}`);
+							};
+						}
+					} catch {
+						// Ignora se il file non è più leggibile
+					}
+				}
+
+				const copyBtn = metaActions.createEl("button", {
+					cls: "ag-mini-btn",
 					text: "Copia",
 				});
 				copyBtn.type = "button";
@@ -787,6 +915,20 @@ class AntigravitySettingTab extends PluginSettingTab {
 					.setValue(this.plugin.settings.effortLevel)
 					.onChange(async (value) => {
 						this.plugin.settings.effortLevel = value as EffortLevel;
+						await this.plugin.saveSettings();
+					})
+			);
+
+		new Setting(containerEl)
+			.setName("Protezione integrità vault")
+			.setDesc(
+				"Impedisce modifiche a .obsidian/ e rinomina/cancellazione di note per non rompere i wikilink."
+			)
+			.addToggle((toggle) =>
+				toggle
+					.setValue(this.plugin.settings.vaultSafetyGuard)
+					.onChange(async (value) => {
+						this.plugin.settings.vaultSafetyGuard = value;
 						await this.plugin.saveSettings();
 					})
 			);
