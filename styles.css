@@ -758,3 +758,13 @@
     max-width: 150px;
   }
 }
+
+.ag-composer .ag-textarea,
+.ag-composer .ag-textarea:focus,
+.ag-composer .ag-textarea:focus-visible {
+  border: 0;
+  outline: none;
+  box-shadow: none;
+  background: transparent;
+  resize: none;
+}
