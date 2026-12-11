@@ -179,12 +179,12 @@ class AntigravityChatView extends ItemView {
 	private isAborted = false;
 	private sessionComponent: Component = new Component();
 	private contextChipEl: HTMLButtonElement | null = null;
+	private chipTextEl: HTMLSpanElement | null = null;
 	private modelSelectEl: HTMLSelectElement | null = null;
 	private mentionMenuEl: HTMLDivElement | null = null;
 	private mentionMatches: TFile[] = [];
 	private mentionSelectedIndex = 0;
 
-	// Stato persistente dell'ultimo editor Markdown attivo (non si perde cliccando la chat)
 	private lastMarkdownFile: TFile | null = null;
 	private lastSelectionText = "";
 
@@ -207,16 +207,21 @@ class AntigravityChatView extends ItemView {
 
 	async onOpen() {
 		this.sessionComponent.load();
-		const container = this.containerEl.children[1];
-		container.empty();
-		container.addClass("ag-chat-container");
+		const viewContent = this.containerEl.children[1] as HTMLElement;
+		viewContent.empty();
+		viewContent.style.padding = "0";
+		viewContent.style.overflow = "hidden";
 
-		// Inizializza riferimento al file corrente
+		const container = viewContent.createDiv({ cls: "ag-chat-container" });
+
 		this.syncActiveMarkdownState();
 
 		// Header
 		const header = container.createDiv({ cls: "ag-header" });
-		header.createSpan({ cls: "ag-header-title", text: "Gemini" });
+		const brand = header.createDiv({ cls: "ag-header-brand" });
+		const brandIcon = brand.createSpan({ cls: "ag-header-icon" });
+		setIcon(brandIcon, "sparkles");
+		brand.createSpan({ cls: "ag-header-title", text: "Gemini" });
 
 		const controls = header.createDiv({ cls: "ag-controls" });
 		const modeSelect = controls.createEl("select", { cls: "ag-select" });
@@ -236,17 +241,45 @@ class AntigravityChatView extends ItemView {
 		};
 
 		const newChatBtn = controls.createEl("button", { cls: "ag-icon-btn" });
+		newChatBtn.type = "button";
 		newChatBtn.title = "Nuova chat";
 		setIcon(newChatBtn, "plus");
 
-		// Area messaggi
-		const messagesEl = container.createDiv({ cls: "ag-messages" });
+		// Area messaggi + scroll intelligente
+		const messagesWrap = container.createDiv({ cls: "ag-messages-wrap" });
+		const messagesEl = messagesWrap.createDiv({ cls: "ag-messages" });
+
+		const scrollBottomBtn = messagesWrap.createEl("button", {
+			cls: "ag-scroll-bottom-btn",
+		});
+		scrollBottomBtn.type = "button";
+		scrollBottomBtn.title = "Vai in fondo";
+		setIcon(scrollBottomBtn, "arrow-down");
+
+		let isUserScrolledUp = false;
+		const scrollToBottom = (force = false) => {
+			if (force || !isUserScrolledUp) {
+				messagesEl.scrollTop = messagesEl.scrollHeight;
+				isUserScrolledUp = false;
+				scrollBottomBtn.removeClass("is-visible");
+			}
+		};
+
+		messagesEl.addEventListener("scroll", () => {
+			const distanceFromBottom =
+				messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight;
+			isUserScrolledUp = distanceFromBottom > 60;
+			scrollBottomBtn.toggleClass("is-visible", isUserScrolledUp);
+		});
+
+		scrollBottomBtn.onclick = () => scrollToBottom(true);
+
 		const showEmptyState = () => {
 			messagesEl.empty();
-			messagesEl.createDiv({
-				cls: "ag-empty-state",
-				text: "Chiedi qualcosa sulle tue note\nDigita @ per citare un file",
-			});
+			const empty = messagesEl.createDiv({ cls: "ag-empty-state" });
+			empty.createDiv({ cls: "ag-empty-title", text: "Chiedi al tuo vault" });
+			empty.createDiv({ text: "Usa @ per citare una nota o seleziona del testo" });
+			scrollBottomBtn.removeClass("is-visible");
 		};
 		showEmptyState();
 
@@ -285,12 +318,12 @@ class AntigravityChatView extends ItemView {
 		const composer = composerWrap.createDiv({ cls: "ag-composer" });
 		const textarea = composer.createEl("textarea", {
 			cls: "ag-textarea",
-			attr: { placeholder: "Chiedi a Gemini... (@ per citare una nota)", rows: "2" },
+			attr: { placeholder: "Chiedi a Gemini...", rows: "2" },
 		});
 
 		const autoResize = () => {
 			textarea.style.height = "auto";
-			textarea.style.height = `${Math.min(textarea.scrollHeight, 160)}px`;
+			textarea.style.height = `${Math.min(textarea.scrollHeight, 150)}px`;
 		};
 
 		const closeMentionMenu = () => {
@@ -367,6 +400,9 @@ class AntigravityChatView extends ItemView {
 		// Chip nota attiva / selezione
 		const chip = footerLeft.createEl("button", { cls: "ag-context-chip" });
 		chip.type = "button";
+		const chipIcon = chip.createSpan({ cls: "ag-chip-icon" });
+		setIcon(chipIcon, "file-text");
+		this.chipTextEl = chip.createSpan({ cls: "ag-chip-text" });
 		this.contextChipEl = chip;
 		this.updateContextChip();
 
@@ -376,8 +412,10 @@ class AntigravityChatView extends ItemView {
 			this.updateContextChip();
 		};
 
+		const modelRow = footerLeft.createDiv({ cls: "ag-model-row" });
+
 		// Selettore modello
-		const modelSelect = footerLeft.createEl("select", {
+		const modelSelect = modelRow.createEl("select", {
 			cls: "ag-select ag-select-subtle",
 		});
 		modelSelect.title = "Modello Gemini";
@@ -391,10 +429,10 @@ class AntigravityChatView extends ItemView {
 		};
 
 		// Selettore effort
-		const effortSelect = footerLeft.createEl("select", {
+		const effortSelect = modelRow.createEl("select", {
 			cls: "ag-select ag-select-subtle",
 		});
-		effortSelect.title = "Effort (Fast = risposta rapida, High = ragionamento profondo)";
+		effortSelect.title = "Velocità / ragionamento";
 		const efforts: Array<{ value: EffortLevel; label: string }> = [
 			{ value: "low", label: "Fast" },
 			{ value: "medium", label: "Med" },
@@ -410,7 +448,6 @@ class AntigravityChatView extends ItemView {
 			await this.plugin.saveSettings();
 		};
 
-		// Listener eventi workspace e selezione editor
 		this.registerEvent(
 			this.app.workspace.on("active-leaf-change", () => {
 				this.syncActiveMarkdownState();
@@ -432,9 +469,10 @@ class AntigravityChatView extends ItemView {
 
 		const actionBtn = footer.createEl("button", {
 			cls: "ag-send-btn mod-cta",
-			text: "Invia",
 		});
 		actionBtn.type = "button";
+		actionBtn.title = "Invia (Invio)";
+		setIcon(actionBtn, "arrow-up");
 
 		const triggerSend = () => {
 			if (this.activeProcess) {
@@ -448,7 +486,7 @@ class AntigravityChatView extends ItemView {
 			closeMentionMenu();
 			textarea.value = "";
 			autoResize();
-			this.sendMessage(prompt, messagesEl, actionBtn);
+			this.sendMessage(prompt, messagesEl, actionBtn, scrollToBottom);
 		};
 
 		actionBtn.onclick = triggerSend;
@@ -565,22 +603,22 @@ class AntigravityChatView extends ItemView {
 	}
 
 	private updateContextChip() {
-		if (!this.contextChipEl) return;
+		if (!this.contextChipEl || !this.chipTextEl) return;
 		const file = this.lastMarkdownFile;
 		const enabled = this.plugin.settings.includeActiveNote && Boolean(file);
 
 		this.contextChipEl.toggleClass("is-active", enabled);
 		if (!file) {
-			this.contextChipEl.setText("Nessuna nota");
+			this.chipTextEl.setText("Nessuna nota");
 			this.contextChipEl.title = "Apri una nota per includerla nel contesto";
 		} else if (this.plugin.settings.includeActiveNote) {
-			const suffix = this.lastSelectionText ? " (sel)" : "";
-			this.contextChipEl.setText(`@ ${file.basename}${suffix}`);
+			const suffix = this.lastSelectionText ? " · sel" : "";
+			this.chipTextEl.setText(`${file.basename}${suffix}`);
 			this.contextChipEl.title = this.lastSelectionText
 				? `Nota + selezione inclusa: ${file.path}`
 				: `Nota inclusa: ${file.path}`;
 		} else {
-			this.contextChipEl.setText(`${file.basename} (off)`);
+			this.chipTextEl.setText(`${file.basename} (off)`);
 			this.contextChipEl.title = "Clicca per includere la nota attiva";
 		}
 	}
@@ -614,10 +652,21 @@ class AntigravityChatView extends ItemView {
 		return parts.join("\n\n");
 	}
 
+	private renderThinkingState(container: HTMLElement, statusLabel: string) {
+		container.empty();
+		const row = container.createDiv({ cls: "ag-thinking-row" });
+		const dots = row.createSpan({ cls: "ag-typing-dots" });
+		dots.createSpan();
+		dots.createSpan();
+		dots.createSpan();
+		row.createSpan({ text: statusLabel });
+	}
+
 	private async sendMessage(
 		userPrompt: string,
 		messagesEl: HTMLElement,
-		actionBtn: HTMLButtonElement
+		actionBtn: HTMLButtonElement,
+		scrollToBottom: (force?: boolean) => void
 	) {
 		const adapter = this.app.vault.adapter;
 		if (!(adapter instanceof FileSystemAdapter)) {
@@ -633,7 +682,6 @@ class AntigravityChatView extends ItemView {
 		const targetFile = this.lastMarkdownFile;
 		const mode = this.plugin.settings.defaultMode;
 
-		// Snapshot in memoria della nota attiva prima di eventuali modifiche
 		let backupContent: string | null = null;
 		if (targetFile && mode !== "plan") {
 			try {
@@ -649,9 +697,9 @@ class AntigravityChatView extends ItemView {
 		userBubble.setText(userPrompt);
 
 		const botWrap = messagesEl.createDiv({ cls: "ag-msg-bot-wrap" });
-		const botBubble = botWrap.createDiv({ cls: "ag-msg-bot ag-msg-status" });
-		botBubble.setText("Pensando...");
-		messagesEl.scrollTop = messagesEl.scrollHeight;
+		const botBubble = botWrap.createDiv({ cls: "ag-msg-bot" });
+		this.renderThinkingState(botBubble, "Elaborazione");
+		scrollToBottom(true);
 
 		const args: string[] = [
 			"-p",
@@ -677,8 +725,10 @@ class AntigravityChatView extends ItemView {
 		const startTime = Date.now();
 		this.isAborted = false;
 
-		actionBtn.setText("Stop");
 		actionBtn.removeClass("mod-cta");
+		actionBtn.addClass("is-stop");
+		actionBtn.title = "Interrompi";
+		setIcon(actionBtn, "square");
 
 		let child: ChildProcess;
 		try {
@@ -688,7 +738,7 @@ class AntigravityChatView extends ItemView {
 				stdio: ["ignore", "pipe", "pipe"],
 			});
 		} catch (err: any) {
-			botBubble.removeClass("ag-msg-status");
+			botBubble.empty();
 			botBubble.addClass("ag-msg-error");
 			botBubble.setText(`Impossibile avviare Antigravity CLI: ${err.message}`);
 			this.resetButton(actionBtn);
@@ -729,11 +779,10 @@ class AntigravityChatView extends ItemView {
 				if (eventType.includes("tool") || obj.tool_name || obj.tool) {
 					const toolName = obj.tool_name || obj.tool || "vault";
 					if (!streamedText) {
-						botBubble.setText(`Lettura/analisi (${toolName})...`);
+						this.renderThinkingState(botBubble, `Analisi (${toolName})`);
 					}
 				}
 
-				// Risultato completo finale vs chunk incrementale
 				if (
 					typeof obj.response === "string" ||
 					typeof obj.result === "string" ||
@@ -746,10 +795,12 @@ class AntigravityChatView extends ItemView {
 				} else {
 					const chunk = extractTextFromEvent(obj);
 					if (chunk) {
+						if (!streamedText) {
+							botBubble.empty();
+						}
 						streamedText += chunk;
-						botBubble.removeClass("ag-msg-status");
 						botBubble.setText(streamedText);
-						messagesEl.scrollTop = messagesEl.scrollHeight;
+						scrollToBottom(false);
 					}
 				}
 			} catch {
@@ -772,7 +823,7 @@ class AntigravityChatView extends ItemView {
 
 		child.on("error", (err: Error) => {
 			window.clearTimeout(killTimer);
-			botBubble.removeClass("ag-msg-status");
+			botBubble.empty();
 			botBubble.addClass("ag-msg-error");
 			botBubble.setText(
 				`CLI non trovata (${binary}): verifica che Antigravity CLI sia installata.`
@@ -786,9 +837,9 @@ class AntigravityChatView extends ItemView {
 				handleNdjsonLine(lineBuffer);
 			}
 			this.resetButton(actionBtn);
-			botBubble.removeClass("ag-msg-status");
 
 			if (this.isAborted) {
+				botBubble.empty();
 				botBubble.addClass("ag-msg-status");
 				botBubble.setText("Generazione interrotta.");
 				return;
@@ -812,20 +863,21 @@ class AntigravityChatView extends ItemView {
 
 				const metaActions = meta.createDiv({ cls: "ag-meta-actions" });
 
-				// Se la nota attiva è stata modificata su disco, mostra pulsante di ripristino
 				if (targetFile && backupContent !== null) {
 					try {
 						const currentContent = await this.app.vault.read(targetFile);
 						if (currentContent !== backupContent) {
 							const restoreBtn = metaActions.createEl("button", {
 								cls: "ag-mini-btn ag-mini-btn-warn",
-								text: "Ripristina nota",
 							});
 							restoreBtn.type = "button";
+							const rIcon = restoreBtn.createSpan();
+							setIcon(rIcon, "rotate-ccw");
+							const rLabel = restoreBtn.createSpan({ text: "Ripristina" });
 							const savedSnapshot = backupContent;
 							restoreBtn.onclick = async () => {
 								await this.app.vault.modify(targetFile, savedSnapshot);
-								restoreBtn.setText("Ripristinata");
+								rLabel.setText("Ripristinata");
 								restoreBtn.disabled = true;
 								new Notice(`Ripristinato: ${targetFile.basename}`);
 							};
@@ -837,30 +889,41 @@ class AntigravityChatView extends ItemView {
 
 				const copyBtn = metaActions.createEl("button", {
 					cls: "ag-mini-btn",
-					text: "Copia",
 				});
 				copyBtn.type = "button";
+				copyBtn.title = "Copia risposta";
+				const cIcon = copyBtn.createSpan();
+				setIcon(cIcon, "copy");
+				const cLabel = copyBtn.createSpan({ text: "Copia" });
+
 				copyBtn.onclick = async () => {
 					await navigator.clipboard.writeText(replyText);
-					copyBtn.setText("Copiato");
-					setTimeout(() => copyBtn.setText("Copia"), 1500);
+					setIcon(cIcon, "check");
+					cLabel.setText("Copiato");
+					setTimeout(() => {
+						setIcon(cIcon, "copy");
+						cLabel.setText("Copia");
+					}, 1500);
 				};
 			} else {
 				const errDetail =
 					errorText ||
 					stderrBuf.trim() ||
 					`Nessuna risposta dalla CLI (exit code ${code ?? "?"}).`;
+				botBubble.empty();
 				botBubble.addClass("ag-msg-error");
 				botBubble.setText(errDetail);
 			}
-			messagesEl.scrollTop = messagesEl.scrollHeight;
+			scrollToBottom(false);
 		});
 	}
 
 	private resetButton(actionBtn: HTMLButtonElement) {
 		this.activeProcess = null;
-		actionBtn.setText("Invia");
+		actionBtn.removeClass("is-stop");
 		actionBtn.addClass("mod-cta");
+		actionBtn.title = "Invia (Invio)";
+		setIcon(actionBtn, "arrow-up");
 	}
 }
 
