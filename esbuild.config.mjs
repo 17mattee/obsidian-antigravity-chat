@@ -3,7 +3,6 @@ import esbuild from "esbuild";
 import process from "process";
 import builtins from "builtin-modules";
 import fs from "fs";
-import path from "path";
 import os from "os";
 
 const prod = process.argv[2] === "production";
