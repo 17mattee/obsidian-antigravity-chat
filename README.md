@@ -37,3 +37,9 @@ A lightweight, native-feeling Gemini sidebar agent for **Obsidian Desktop** powe
 1. Download `manifest.json`, `main.js`, and `styles.css` from the latest [GitHub Release](../../releases).
 2. Create the folder `<your-vault>/.obsidian/plugins/antigravity-gemini-chat/` and copy the three files inside.
 3. Reload Obsidian and enable the plugin in **Settings → Community plugins**.
+
+## Why `child_process` and `fs` Are Used
+
+- **`child_process`:** Spawns the local Antigravity CLI (`agy`) binary on your machine to run prompts and stream JSON events (`--output-format stream-json`).
+- **`fs`:** Checks local binary paths (`agy` / `agy.exe`) and cleans up child processes on Windows (`taskkill`) when stopping or unloading.
+- **Vault edits & rollback:** Vault reading, writing, and trashing use Obsidian's `Vault` API (`this.app.vault`), with per-turn snapshots so you can revert changes.

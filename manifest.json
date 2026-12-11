@@ -1,9 +1,9 @@
 {
   "id": "antigravity-gemini-chat",
   "name": "Antigravity Gemini Chat",
-  "version": "0.9.1",
+  "version": "0.9.2",
   "minAppVersion": "1.5.0",
-  "description": "Chat with Gemini and edit Markdown, Canvas, and binary files directly in your vault via Antigravity CLI",
+  "description": "Chat with Gemini and edit Markdown, Canvas, and binary files directly in your vault via Antigravity CLI.",
   "author": "Matteo",
   "isDesktopOnly": true
 }
