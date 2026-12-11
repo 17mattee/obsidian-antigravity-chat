@@ -19,7 +19,6 @@ const VIEW_TYPE_ANTIGRAVITY = "antigravity-chat-view";
 const PROCESS_TIMEOUT_MS = 180_000;
 
 type AgentMode = "plan" | "accept-edits" | "auto";
-type EffortLevel = "" | "low" | "medium" | "high" | "xhigh";
 
 interface ModelOption {
 	id: string;
@@ -35,7 +34,6 @@ interface AntigravitySettings {
 	binaryPath: string;
 	defaultMode: AgentMode;
 	selectedModel: string;
-	effortLevel: EffortLevel;
 	includeActiveNote: boolean;
 	vaultSafetyGuard: boolean;
 }
@@ -44,7 +42,6 @@ const DEFAULT_SETTINGS: AntigravitySettings = {
 	binaryPath: "",
 	defaultMode: "plan",
 	selectedModel: "",
-	effortLevel: "" as EffortLevel,
 	includeActiveNote: true,
 	vaultSafetyGuard: true,
 };
@@ -101,24 +98,6 @@ function getShellEnv(): NodeJS.ProcessEnv {
 		NO_COLOR: "1",
 		PATH: `/opt/homebrew/bin:/usr/local/bin:${process.env.PATH ?? ""}`,
 	};
-}
-
-function extractTextFromEvent(obj: any): string {
-	if (!obj || typeof obj !== "object") return "";
-	if (typeof obj.response === "string") return obj.response;
-	if (typeof obj.result === "string") return obj.result;
-	if (typeof obj.delta === "string") return obj.delta;
-	if (typeof obj.text === "string") return obj.text;
-	if (typeof obj.content === "string") return obj.content;
-	if (Array.isArray(obj.content)) {
-		return obj.content
-			.map((part: any) => (typeof part?.text === "string" ? part.text : ""))
-			.join("");
-	}
-	if (obj.message && typeof obj.message === "object") {
-		return extractTextFromEvent(obj.message);
-	}
-	return "";
 }
 
 export default class AntigravityChatPlugin extends Plugin {
@@ -414,7 +393,7 @@ class AntigravityChatView extends ItemView {
 
 		const modelRow = footerLeft.createDiv({ cls: "ag-model-row" });
 
-		// Selettore modello
+		// Selettore unico modello
 		const modelSelect = modelRow.createEl("select", {
 			cls: "ag-select ag-select-subtle",
 		});
@@ -691,10 +670,6 @@ class AntigravityChatView extends ItemView {
 			"stream-json",
 		];
 
-		if (this.plugin.settings.effortLevel) {
-			args.push("--effort", this.plugin.settings.effortLevel);
-		}
-
 		if (this.plugin.settings.selectedModel) {
 			args.push("--model", this.plugin.settings.selectedModel);
 		}
@@ -749,40 +724,43 @@ class AntigravityChatView extends ItemView {
 
 			try {
 				const obj = JSON.parse(line);
-				if (obj.conversation_id) {
-					this.conversationId = String(obj.conversation_id);
+				const convId =
+					obj.conversation_id ||
+					obj.step_update?.conversation_id ||
+					obj.result?.conversation_id;
+				if (convId) {
+					this.conversationId = String(convId);
 				}
 
 				if (obj.error) {
 					errorText = String(obj.error);
 				}
 
-				const eventType = String(obj.type || "");
-				if (eventType.includes("tool") || obj.tool_name || obj.tool) {
-					const toolName = obj.tool_name || obj.tool || "vault";
-					if (!streamedText) {
-						this.renderThinkingState(botBubble, `Analisi (${toolName})`);
-					}
-				}
+				const eventName = String(obj.event || "");
 
-				if (
-					typeof obj.response === "string" ||
-					typeof obj.result === "string" ||
-					eventType === "result"
-				) {
-					const full = extractTextFromEvent(obj).trim();
-					if (full) {
-						finalResultText = full;
-					}
-				} else {
-					const chunk = extractTextFromEvent(obj);
-					if (chunk) {
-						if (!streamedText) {
-							botBubble.empty();
+				if (eventName === "step_update" && obj.step_update) {
+					const step = obj.step_update;
+					const stepType = String(step.step_type || "");
+
+					if (stepType === "agent_response") {
+						if (typeof step.text_delta === "string" && step.text_delta.length > 0) {
+							if (!streamedText) {
+								botBubble.empty();
+							}
+							streamedText += step.text_delta;
+							botBubble.setText(streamedText);
+							scrollToBottom(false);
 						}
-						streamedText += chunk;
-						botBubble.setText(streamedText);
-						scrollToBottom(false);
+					} else if (stepType && stepType !== "user_input" && !streamedText) {
+						this.renderThinkingState(botBubble, `Analisi (${stepType})`);
+					}
+				} else if (eventName === "result" && obj.result) {
+					const res = obj.result;
+					if (typeof res.response === "string" && res.response.trim()) {
+						finalResultText = res.response.trim();
+					}
+					if (res.status && res.status !== "SUCCESS" && !finalResultText) {
+						errorText = String(res.error || `Stato CLI: ${res.status}`);
 					}
 				}
 			} catch {
@@ -944,23 +922,6 @@ class AntigravitySettingTab extends PluginSettingTab {
 					.setValue(this.plugin.settings.defaultMode)
 					.onChange(async (value) => {
 						this.plugin.settings.defaultMode = value as AgentMode;
-						await this.plugin.saveSettings();
-					})
-			);
-
-		new Setting(containerEl)
-			.setName("Livello di ragionamento (Effort)")
-			.setDesc("Fast (low) riduce i tempi di risposta per domande rapide.")
-			.addDropdown((drop) =>
-				drop
-					.addOption("", "Automatico (dal modello)")
-					.addOption("low", "Fast (low)")
-					.addOption("medium", "Medium")
-					.addOption("high", "High")
-					.addOption("xhigh", "Max (xhigh)")
-					.setValue(this.plugin.settings.effortLevel)
-					.onChange(async (value) => {
-						this.plugin.settings.effortLevel = value as EffortLevel;
 						await this.plugin.saveSettings();
 					})
 			);
