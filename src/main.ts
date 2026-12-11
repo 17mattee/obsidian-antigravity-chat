@@ -160,8 +160,28 @@ function isIgnoredVaultPath(filePath: string): boolean {
 	);
 }
 
+function applyElementStyle(
+	el: HTMLElement | null | undefined,
+	props: Record<string, string>
+): void {
+	if (!el) return;
+	const withCssProps = el as unknown as {
+		setCssProps?: (p: Record<string, string>) => void;
+	};
+	if (typeof withCssProps.setCssProps === "function") {
+		const cssVarProps: Record<string, string> = {};
+		for (const [k, v] of Object.entries(props)) {
+			cssVarProps[`--ag-${k.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)}`] = v;
+		}
+		withCssProps.setCssProps(cssVarProps);
+	}
+	for (const [k, v] of Object.entries(props)) {
+		(el.style as unknown as Record<string, string>)[k] = v;
+	}
+}
+
 function stripAnsi(text: string): string {
-	return text.replace(/\x1B\[[0-9;]*[a-zA-Z]/g, "");
+	return text.replace(new RegExp(`${String.fromCharCode(0x1b)}\\[[0-9;]*[a-zA-Z]`, "g"), "");
 }
 
 function formatStepLabel(stepType: string, toolName?: string): string {
@@ -336,7 +356,7 @@ export default class AntigravityChatPlugin extends Plugin {
 		);
 
 		this.addRibbonIcon("bot", "Gemini Chat", () => {
-			this.activateView();
+			void this.activateView();
 		});
 
 		this.addCommand({
@@ -434,7 +454,7 @@ export default class AntigravityChatPlugin extends Plugin {
 		}
 
 		if (leaf) {
-			workspace.revealLeaf(leaf);
+			workspace.setActiveLeaf(leaf, { focus: true });
 			if (leaf.view instanceof AntigravityChatView) {
 				return leaf.view;
 			}
@@ -552,8 +572,8 @@ class AntigravityChatView extends ItemView {
 		if (text) {
 			this.textareaEl.value = text;
 		}
-		this.textareaEl.style.height = "auto";
-		this.textareaEl.style.height = `${Math.min(this.textareaEl.scrollHeight, 150)}px`;
+		applyElementStyle(this.textareaEl, { height: "auto" });
+		applyElementStyle(this.textareaEl, { height: `${Math.min(this.textareaEl.scrollHeight, 150)}px` });
 		if (focus) {
 			this.textareaEl.focus();
 			const end = this.textareaEl.value.length;
@@ -632,8 +652,7 @@ class AntigravityChatView extends ItemView {
 
 		const viewContent = this.containerEl.children[1] as HTMLElement;
 		viewContent.empty();
-		viewContent.style.padding = "0";
-		viewContent.style.overflow = "hidden";
+		applyElementStyle(viewContent, { padding: "0", overflow: "hidden" });
 
 		const container = viewContent.createDiv({ cls: "ag-chat-container" });
 
@@ -739,7 +758,7 @@ class AntigravityChatView extends ItemView {
 				pill.title = ch.path;
 				if (ch.kind !== "deleted") {
 					pill.onclick = () => {
-						this.app.workspace.openLinkText(ch.path, "", false);
+						void this.app.workspace.openLinkText(ch.path, "", false);
 					};
 				}
 			}
@@ -792,7 +811,7 @@ class AntigravityChatView extends ItemView {
 						await navigator.clipboard.writeText(msg.text);
 						setIcon(cIcon, "check");
 						cLabel.setText("Copiato");
-						setTimeout(() => {
+						window.setTimeout(() => {
 							setIcon(cIcon, "copy");
 							cLabel.setText("Copia");
 						}, 1500);
@@ -911,14 +930,14 @@ class AntigravityChatView extends ItemView {
 				const href = link.getAttribute("data-href") || link.getAttribute("href");
 				if (href) {
 					const sourcePath = this.lastActiveFile?.path ?? "";
-					this.app.workspace.openLinkText(href, sourcePath, false);
+					void this.app.workspace.openLinkText(href, sourcePath, false);
 				}
 			}
 		});
 
 		newChatBtn.onclick = () => {
 			historyMenu.removeClass("is-open");
-			this.resetConversation();
+			void this.resetConversation();
 		};
 
 		// Composer + menu @ + paste immagini
@@ -934,8 +953,8 @@ class AntigravityChatView extends ItemView {
 		this.textareaEl = textarea;
 
 		const autoResize = () => {
-			textarea.style.height = "auto";
-			textarea.style.height = `${Math.min(textarea.scrollHeight, 150)}px`;
+			applyElementStyle(textarea, { height: "auto" });
+			applyElementStyle(textarea, { height: `${Math.min(textarea.scrollHeight, 150)}px` });
 		};
 
 		const closeMentionMenu = () => {
@@ -1137,7 +1156,7 @@ class AntigravityChatView extends ItemView {
 			closeMentionMenu();
 			textarea.value = "";
 			autoResize();
-			this.sendMessage(prompt, messagesEl, actionBtn, scrollToBottom);
+			void this.sendMessage(prompt, messagesEl, actionBtn, scrollToBottom);
 		};
 
 		actionBtn.onclick = triggerSend;
@@ -1796,7 +1815,7 @@ class AntigravityChatView extends ItemView {
 						pill.title = ch.path;
 						if (ch.kind !== "deleted") {
 							pill.onclick = () => {
-								this.app.workspace.openLinkText(ch.path, "", false);
+								void this.app.workspace.openLinkText(ch.path, "", false);
 							};
 						}
 					}
@@ -1831,7 +1850,7 @@ class AntigravityChatView extends ItemView {
 						rLabel.setText(`Ripristinati (${count})`);
 						restoreBtn.disabled = true;
 						if (changesBox) {
-							changesBox.style.opacity = "0.55";
+							applyElementStyle(changesBox, { opacity: "0.55" });
 						}
 						new Notice(`Ripristinati ${count} file nel vault`);
 					};
@@ -1850,7 +1869,7 @@ class AntigravityChatView extends ItemView {
 					await navigator.clipboard.writeText(replyText);
 					setIcon(cIcon, "check");
 					cLabel.setText("Copiato");
-					setTimeout(() => {
+					window.setTimeout(() => {
 						setIcon(cIcon, "copy");
 						cLabel.setText("Copia");
 					}, 1500);
