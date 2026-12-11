@@ -36,6 +36,7 @@ interface AntigravitySettings {
 	selectedModel: string;
 	includeActiveNote: boolean;
 	vaultSafetyGuard: boolean;
+	cachedModels: ModelOption[];
 }
 
 const DEFAULT_SETTINGS: AntigravitySettings = {
@@ -44,6 +45,7 @@ const DEFAULT_SETTINGS: AntigravitySettings = {
 	selectedModel: "",
 	includeActiveNote: true,
 	vaultSafetyGuard: true,
+	cachedModels: [],
 };
 
 const VAULT_SAFETY_RULES = [
@@ -55,6 +57,25 @@ const VAULT_SAFETY_RULES = [
 
 function stripAnsi(text: string): string {
 	return text.replace(/\x1B\[[0-9;]*[a-zA-Z]/g, "");
+}
+
+function formatModelLabel(id: string): string {
+	if (!id) return "Default";
+	const withoutPrefix = id.replace(/^gemini-\d+-/i, "");
+	const parts = withoutPrefix.split("-").filter(Boolean);
+	if (parts.length >= 2) {
+		const base = parts[0].charAt(0).toUpperCase() + parts[0].slice(1);
+		const variant = parts
+			.slice(1)
+			.map((p) =>
+				p.toLowerCase() === "xhigh"
+					? "XHigh"
+					: p.charAt(0).toUpperCase() + p.slice(1)
+			)
+			.join(" ");
+		return `${base} (${variant})`;
+	}
+	return id;
 }
 
 function resolveAgyBinary(configuredPath: string): string {
@@ -143,7 +164,37 @@ export default class AntigravityChatPlugin extends Plugin {
 	}
 
 	async loadSettings() {
-		this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+		const raw = (await this.loadData()) || {};
+		this.settings = {
+			binaryPath:
+				typeof raw.binaryPath === "string"
+					? raw.binaryPath
+					: DEFAULT_SETTINGS.binaryPath,
+			defaultMode:
+				raw.defaultMode === "plan" ||
+				raw.defaultMode === "accept-edits" ||
+				raw.defaultMode === "auto"
+					? raw.defaultMode
+					: DEFAULT_SETTINGS.defaultMode,
+			selectedModel:
+				typeof raw.selectedModel === "string"
+					? raw.selectedModel
+					: DEFAULT_SETTINGS.selectedModel,
+			includeActiveNote:
+				typeof raw.includeActiveNote === "boolean"
+					? raw.includeActiveNote
+					: DEFAULT_SETTINGS.includeActiveNote,
+			vaultSafetyGuard:
+				typeof raw.vaultSafetyGuard === "boolean"
+					? raw.vaultSafetyGuard
+					: DEFAULT_SETTINGS.vaultSafetyGuard,
+			cachedModels: Array.isArray(raw.cachedModels)
+				? raw.cachedModels.filter(
+						(m: any) =>
+							m && typeof m.id === "string" && typeof m.label === "string"
+					)
+				: [],
+		};
 	}
 
 	async saveSettings() {
@@ -393,13 +444,13 @@ class AntigravityChatView extends ItemView {
 
 		const modelRow = footerLeft.createDiv({ cls: "ag-model-row" });
 
-		// Selettore unico modello
+		// Selettore unico modello inizializzato subito dalla cache salvata (zero flash)
 		const modelSelect = modelRow.createEl("select", {
 			cls: "ag-select ag-select-subtle",
 		});
 		modelSelect.title = "Modello Gemini";
 		this.modelSelectEl = modelSelect;
-		this.populateModels([DEFAULT_MODEL_OPTION]);
+		this.populateModels([DEFAULT_MODEL_OPTION, ...this.plugin.settings.cachedModels]);
 		this.loadAvailableModels();
 
 		modelSelect.onchange = async () => {
@@ -522,7 +573,9 @@ class AntigravityChatView extends ItemView {
 
 		const current = this.plugin.settings.selectedModel;
 		const exists = models.some((m) => m.id === current);
-		const list = exists ? models : [{ id: current, label: current }, ...models];
+		const list = exists
+			? models
+			: [{ id: current, label: formatModelLabel(current) }, ...models];
 
 		for (const m of list) {
 			const opt = this.modelSelectEl.createEl("option", {
@@ -541,9 +594,9 @@ class AntigravityChatView extends ItemView {
 			binary,
 			["models"],
 			{ env: getShellEnv(), timeout: 5000 },
-			(err: Error | null, stdout: string) => {
+			async (err: Error | null, stdout: string) => {
 				if (err || !stdout) return;
-				const parsed: ModelOption[] = [DEFAULT_MODEL_OPTION];
+				const parsedModels: ModelOption[] = [];
 				for (const rawLine of stripAnsi(stdout).split("\n")) {
 					const line = rawLine.trim();
 					if (!line) continue;
@@ -551,11 +604,18 @@ class AntigravityChatView extends ItemView {
 					if (match) {
 						const id = match[1];
 						const label = match[2].replace(/^Gemini\s+\d+\s+/i, "");
-						parsed.push({ id, label });
+						parsedModels.push({ id, label });
 					}
 				}
-				if (parsed.length > 1) {
-					this.populateModels(parsed);
+				if (parsedModels.length > 0) {
+					const changed =
+						JSON.stringify(parsedModels) !==
+						JSON.stringify(this.plugin.settings.cachedModels);
+					if (changed) {
+						this.plugin.settings.cachedModels = parsedModels;
+						await this.plugin.saveSettings();
+					}
+					this.populateModels([DEFAULT_MODEL_OPTION, ...parsedModels]);
 				}
 			}
 		);
