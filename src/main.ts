@@ -1815,7 +1815,7 @@ class AntigravityChatView extends ItemView {
 				const parsedModels: ModelOption[] = [];
 				for (const rawLine of stripAnsi(stdout).split("\n")) {
 					const line = rawLine.trim();
-					if (!line) continue;
+					if (!line || /^fetching\b/i.test(line)) continue;
 					const match = line.match(/^(\S+)\s+(.+)$/);
 					if (match) {
 						const id = match[1];
