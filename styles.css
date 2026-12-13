@@ -768,3 +768,69 @@
   background: transparent;
   resize: none;
 }
+
+/* === Responsive Composer & Model Selector Fix (v1.0.4) === */
+.setting-item-control {
+  display: flex !important;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+[class*="ag-"][class*="footer"],
+[class*="ag-"][class*="toolbar"],
+[class*="ag-"][class*="controls"],
+[class*="antigravity-"][class*="footer"],
+[class*="antigravity-"][class*="toolbar"],
+[class*="antigravity-"][class*="controls"] {
+  display: flex !important;
+  flex-wrap: nowrap !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 6px !important;
+  width: 100%;
+  min-width: 0;
+}
+
+[class*="ag-"][class*="left"],
+[class*="antigravity-"][class*="left"],
+[class*="ag-"][class*="pickers"],
+[class*="antigravity-"][class*="pickers"] {
+  display: flex !important;
+  flex-wrap: nowrap !important;
+  align-items: center !important;
+  gap: 6px !important;
+  flex: 1 1 auto !important;
+  min-width: 0 !important;
+  overflow: hidden !important;
+}
+
+[class*="ag-"][class*="model"],
+[class*="antigravity-"][class*="model"] {
+  position: relative !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  flex: 1 1 auto !important;
+  min-width: 0 !important;
+  max-width: 100% !important;
+}
+
+[class*="ag-"][class*="model"] select,
+[class*="antigravity-"][class*="model"] select,
+select[class*="ag-"],
+select[class*="antigravity-"] {
+  width: 100% !important;
+  min-width: 0 !important;
+  max-width: 100% !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  white-space: nowrap !important;
+  padding-right: 22px !important;
+}
+
+[class*="ag-"][class*="send"],
+[class*="antigravity-"][class*="send"],
+button[class*="send"] {
+  flex: 0 0 auto !important;
+  margin-left: auto !important;
+}
