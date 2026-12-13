@@ -161,6 +161,7 @@ interface StreamJsonResult {
 interface StreamJsonPayload {
 	conversation_id?: unknown;
 	error?: unknown;
+	short_error?: unknown;
 	event?: unknown;
 	step_update?: StreamJsonStepUpdate;
 	result?: StreamJsonResult;
@@ -325,8 +326,90 @@ function formatRelativeDate(ts: number): string {
 	return new Date(ts).toLocaleDateString();
 }
 
+function extractAgyErrorLine(line: string): string {
+	const trimmed = line.trim();
+	if (!trimmed.startsWith("AGY_ERROR:")) return "";
+	const jsonPart = trimmed.slice("AGY_ERROR:".length).trim();
+	try {
+		const parsed = JSON.parse(jsonPart) as StreamJsonPayload;
+		if (typeof parsed.short_error === "string" && parsed.short_error.trim()) {
+			return parsed.short_error.trim();
+		}
+		if (typeof parsed.error === "string" && parsed.error.trim()) {
+			return parsed.error.trim();
+		}
+	} catch {
+		return jsonPart;
+	}
+	return "";
+}
+
+function classifyCliError(rawError: string, binary: string): {
+	kind: "not_found" | "auth" | "quota" | "generic";
+	message: string;
+} {
+	const cleaned = stripAnsi(rawError).trim();
+	const lower = cleaned.toLowerCase();
+
+	if (
+		lower.includes("enoent") ||
+		lower.includes("not found") ||
+		lower.includes("non trovata") ||
+		lower.includes("is not recognized") ||
+		lower.includes("no such file or directory")
+	) {
+		return {
+			kind: "not_found",
+			message: `Antigravity CLI non trovata (${binary}). Installa Antigravity e verifica il percorso nelle impostazioni.`,
+		};
+	}
+
+	if (
+		lower.includes("unauthenticated") ||
+		lower.includes("not authenticated") ||
+		lower.includes("not logged in") ||
+		lower.includes("please log in") ||
+		lower.includes("login required") ||
+		lower.includes("sign in") ||
+		lower.includes("unauthorized") ||
+		lower.includes("invalid_grant") ||
+		lower.includes("credentials") ||
+		/\b401\b/.test(lower)
+	) {
+		return {
+			kind: "auth",
+			message: `Autenticazione richiesta in Antigravity CLI.\nApri l'app Antigravity (o esegui "agy" nel terminale) ed effettua l'accesso con il tuo account Google, poi clicca su Verifica CLI nelle impostazioni.`,
+		};
+	}
+
+	if (
+		lower.includes("resource_exhausted") ||
+		lower.includes("quota") ||
+		lower.includes("rate limit") ||
+		lower.includes("too many requests") ||
+		lower.includes("limit reached") ||
+		/\b429\b/.test(lower)
+	) {
+		return {
+			kind: "quota",
+			message: `Quota raggiunta per il modello selezionato.\nProva a selezionare un altro modello dal menu in basso (es. Default o Hydrogen) oppure attendi il rinnovo della quota.\n\nDettaglio: ${cleaned}`,
+		};
+	}
+
+	return {
+		kind: "generic",
+		message: cleaned || "Errore durante l'esecuzione di Antigravity CLI.",
+	};
+}
+
 function getExtraUnixDirs(): string[] {
 	const home = osMod.homedir();
+	const envPath = getNodeProcess().env?.PATH ?? "";
+	const pathEntries = envPath
+		.split(":")
+		.map((p) => p.trim())
+		.filter(Boolean);
+
 	const dirs = [
 		"/opt/homebrew/bin",
 		"/usr/local/bin",
@@ -335,6 +418,7 @@ function getExtraUnixDirs(): string[] {
 		pathMod.join(home, ".local", "bin"),
 		pathMod.join(home, ".npm-global", "bin"),
 		pathMod.join(home, ".volta", "bin"),
+		...pathEntries,
 	];
 
 	const nvmVersionsDir = pathMod.join(home, ".nvm", "versions", "node");
@@ -348,7 +432,8 @@ function getExtraUnixDirs(): string[] {
 	} catch {
 		// Ignora se non accessibile
 	}
-	return dirs;
+
+	return Array.from(new Set(dirs));
 }
 
 function resolveAgyBinary(configuredPath: string): string {
@@ -363,15 +448,33 @@ function resolveAgyBinary(configuredPath: string): string {
 		const localAppData = envObj.LOCALAPPDATA ?? "";
 		const appData = envObj.APPDATA ?? "";
 		const programFiles = envObj.ProgramFiles ?? "C:\\Program Files";
-		const winCandidates: string[] = [
-			pathMod.join(localAppData, "Programs", "Antigravity", "agy.exe"),
-			pathMod.join(localAppData, "Programs", "Antigravity", "bin", "agy.cmd"),
-			pathMod.join(programFiles, "Antigravity", "agy.exe"),
-			pathMod.join(appData, "npm", "agy.cmd"),
-			pathMod.join(osMod.homedir(), ".local", "bin", "agy.exe"),
-		];
-		for (const candidate of winCandidates) {
-			if (candidate && fsMod.existsSync(candidate)) return candidate;
+		const pathDirs = (envObj.PATH ?? "")
+			.split(";")
+			.map((d) => d.trim().replace(/^"+|"+$/g, ""))
+			.filter(Boolean);
+
+		const winDirs = Array.from(
+			new Set([
+				localAppData ? pathMod.join(localAppData, "Programs", "Antigravity") : "",
+				localAppData ? pathMod.join(localAppData, "Programs", "Antigravity", "bin") : "",
+				pathMod.join(programFiles, "Antigravity"),
+				pathMod.join(programFiles, "Antigravity", "bin"),
+				appData ? pathMod.join(appData, "npm") : "",
+				pathMod.join(osMod.homedir(), ".local", "bin"),
+				...pathDirs,
+			].filter(Boolean))
+		);
+
+		// Preferisci sempre agy.exe rispetto a agy.cmd per evitare limiti cmd.exe
+		for (const dir of winDirs) {
+			const exeCandidate = pathMod.join(dir, "agy.exe");
+			if (fsMod.existsSync(exeCandidate)) return exeCandidate;
+		}
+		for (const dir of winDirs) {
+			for (const scriptName of ["agy.cmd", "agy.bat"]) {
+				const scriptCandidate = pathMod.join(dir, scriptName);
+				if (fsMod.existsSync(scriptCandidate)) return scriptCandidate;
+			}
 		}
 		return "agy.exe";
 	}
@@ -624,7 +727,7 @@ class AntigravityChatView extends ItemView {
 	private currentSessionId: string | null = null;
 	private conversationId: string | null = null;
 	private activeProcess: TypedChildProcess | null = null;
-	private isAborted = false;
+	private activeTurnAbort: (() => void) | null = null;
 	private turnCounter = 0;
 	private sessionComponent: Component = new Component();
 	private contextChipEl: HTMLButtonElement | null = null;
@@ -659,8 +762,11 @@ class AntigravityChatView extends ItemView {
 
 	public abortRunningProcess() {
 		this.turnCounter++;
+		if (this.activeTurnAbort) {
+			this.activeTurnAbort();
+			this.activeTurnAbort = null;
+		}
 		if (this.activeProcess) {
-			this.isAborted = true;
 			killProcessTree(this.activeProcess);
 			this.activeProcess = null;
 		}
@@ -1227,6 +1333,12 @@ class AntigravityChatView extends ItemView {
 		this.populateModels([DEFAULT_MODEL_OPTION, ...this.plugin.settings.cachedModels]);
 		this.loadAvailableModels();
 
+		modelSelect.addEventListener("mousedown", () => {
+			if (this.plugin.settings.cachedModels.length === 0) {
+				this.loadAvailableModels();
+			}
+		});
+
 		modelSelect.onchange = async () => {
 			this.plugin.settings.selectedModel = modelSelect.value;
 			await this.plugin.saveSettings();
@@ -1645,6 +1757,11 @@ class AntigravityChatView extends ItemView {
 		this.syncActiveFileState();
 
 		const currentTurn = ++this.turnCounter;
+		const turnState = { aborted: false };
+		this.activeTurnAbort = () => {
+			turnState.aborted = true;
+		};
+
 		const emptyState = messagesEl.querySelector(".ag-empty-state");
 		if (emptyState) emptyState.remove();
 
@@ -1714,7 +1831,6 @@ class AntigravityChatView extends ItemView {
 
 		const binary = resolveAgyBinary(this.plugin.settings.binaryPath);
 		const startTime = Date.now();
-		this.isAborted = false;
 
 		actionBtn.removeClass("mod-cta");
 		actionBtn.addClass("is-stop");
@@ -1726,10 +1842,16 @@ class AntigravityChatView extends ItemView {
 			child = spawnAgyProcess(binary, args, vaultPath, getShellEnv());
 		} catch (err: unknown) {
 			beforeSnapshot = null;
+			if (currentTurn === this.turnCounter) {
+				this.activeTurnAbort = null;
+			}
 			const errMsg = err instanceof Error ? err.message : String(err);
-			const msg = `Impossibile avviare Antigravity CLI: ${errMsg}`;
-			this.renderCliError(botBubble, msg);
-			await this.appendMessageToSession(userPrompt, { role: "error", text: msg });
+			const classified = classifyCliError(errMsg, binary);
+			this.renderCliError(botBubble, classified.message);
+			await this.appendMessageToSession(userPrompt, {
+				role: "error",
+				text: classified.message,
+			});
 			this.resetButton(actionBtn);
 			return;
 		}
@@ -1738,7 +1860,7 @@ class AntigravityChatView extends ItemView {
 
 		const killTimer = window.setTimeout(() => {
 			if (this.activeProcess === child) {
-				this.isAborted = true;
+				turnState.aborted = true;
 				killProcessTree(child);
 				new Notice("Timeout raggiunto (10 min): esecuzione interrotta.");
 			}
@@ -1756,6 +1878,12 @@ class AntigravityChatView extends ItemView {
 			const line = stripAnsi(rawLine).trim();
 			if (!line) return;
 
+			const agyErr = extractAgyErrorLine(line);
+			if (agyErr) {
+				errorText = agyErr;
+				return;
+			}
+
 			try {
 				const obj = JSON.parse(line) as StreamJsonPayload;
 				const convId =
@@ -1766,7 +1894,9 @@ class AntigravityChatView extends ItemView {
 					this.conversationId = convId;
 				}
 
-				if (typeof obj.error === "string" && obj.error) {
+				if (typeof obj.short_error === "string" && obj.short_error) {
+					errorText = obj.short_error;
+				} else if (typeof obj.error === "string" && obj.error) {
 					errorText = obj.error;
 				}
 
@@ -1804,7 +1934,7 @@ class AntigravityChatView extends ItemView {
 							streamPreviewEl.setText(streamedText);
 							scrollToBottom(false);
 						}
-					} else if (stepType && stepType !== "user_input") {
+					} else if (stepType && stepType !== "user_input" && stepType !== "error_message") {
 						const friendlyLabel = formatStepLabel(stepType, toolName);
 						if (!streamPreviewEl) {
 							this.renderThinkingState(botBubble, friendlyLabel);
@@ -1846,17 +1976,28 @@ class AntigravityChatView extends ItemView {
 
 		child.stderr?.on("data", (chunk) => {
 			if (currentTurn !== this.turnCounter) return;
-			stderrBuf += stripAnsi(chunk.toString("utf-8"));
+			const textChunk = stripAnsi(chunk.toString("utf-8"));
+			stderrBuf += textChunk;
+			for (const errLine of textChunk.split("\n")) {
+				const agyErr = extractAgyErrorLine(errLine);
+				if (agyErr) {
+					errorText = agyErr;
+				}
+			}
 		});
 
-		child.on("error", () => {
+		child.on("error", (err: Error) => {
 			window.clearTimeout(killTimer);
 			beforeSnapshot = null;
 			if (currentTurn !== this.turnCounter) return;
+			this.activeTurnAbort = null;
 			clearLiveStep();
-			const msg = `CLI non trovata (${binary}): verifica nelle impostazioni che Antigravity CLI sia installata.`;
-			this.renderCliError(botBubble, msg);
-			void this.appendMessageToSession(userPrompt, { role: "error", text: msg });
+			const classified = classifyCliError(err.message, binary);
+			this.renderCliError(botBubble, classified.message);
+			void this.appendMessageToSession(userPrompt, {
+				role: "error",
+				text: classified.message,
+			});
 			this.resetButton(actionBtn, child);
 		});
 
@@ -1866,6 +2007,7 @@ class AntigravityChatView extends ItemView {
 				beforeSnapshot = null;
 				return;
 			}
+			this.activeTurnAbort = null;
 
 			void (async () => {
 				if (lineBuffer.trim()) {
@@ -1874,7 +2016,7 @@ class AntigravityChatView extends ItemView {
 				clearLiveStep();
 				this.resetButton(actionBtn, child);
 
-				if (this.isAborted) {
+				if (turnState.aborted) {
 					beforeSnapshot = null;
 					const statusMsg = "Generazione interrotta.";
 					botBubble.empty();
@@ -2017,16 +2159,21 @@ class AntigravityChatView extends ItemView {
 					});
 				} else {
 					beforeSnapshot = null;
-					const errDetail =
+					const rawErr =
 						errorText ||
 						stderrBuf.trim() ||
 						`Nessuna risposta dalla CLI (exit code ${code ?? "?"}).`;
-					botBubble.empty();
-					botBubble.addClass("ag-msg-error");
-					botBubble.setText(errDetail);
+					const classified = classifyCliError(rawErr, binary);
+					if (classified.kind === "auth" || classified.kind === "not_found") {
+						this.renderCliError(botBubble, classified.message);
+					} else {
+						botBubble.empty();
+						botBubble.addClass("ag-msg-error");
+						botBubble.setText(classified.message);
+					}
 					await this.appendMessageToSession(userPrompt, {
 						role: "error",
-						text: errDetail,
+						text: classified.message,
 					});
 				}
 				scrollToBottom(false);
@@ -2164,8 +2311,8 @@ class AntigravitySettingTab extends PluginSettingTab {
 		let diagBox: HTMLDivElement | null = null;
 
 		new Setting(containerEl)
-			.setName("Diagnostica Antigravity CLI")
-			.setDesc("Verifica percorso, versione e modelli disponibili.")
+			.setName("Diagnostica e autenticazione Antigravity CLI")
+			.setDesc("Verifica percorso, versione, stato di accesso Google e modelli disponibili.")
 			.addButton((btn) =>
 				btn
 					.setButtonText("Verifica CLI")
@@ -2189,11 +2336,12 @@ class AntigravitySettingTab extends PluginSettingTab {
 								if (verErr) {
 									if (!diagBox) return;
 									diagBox.addClass("is-error");
-									const existsNote = fsMod.existsSync(binary)
-										? "Il file esiste ma non risponde."
-										: "Eseguibile non trovato sul percorso indicato.";
+									const classified = classifyCliError(
+										`${verStderr || ""} ${verErr.message}`,
+										binary
+									);
 									diagBox.setText(
-										`Errore CLI (${binary})\n${existsNote}\nDettaglio: ${verStderr || verErr.message}`
+										`Errore CLI (${binary})\n${classified.message}`
 									);
 									return;
 								}
@@ -2204,22 +2352,47 @@ class AntigravitySettingTab extends PluginSettingTab {
 									binary,
 									["models"],
 									{ env, timeout: 6000, shell },
-									(modErr: Error | null, modOut: string) => {
+									(modErr: Error | null, modOut: string, modStderr: string) => {
 										if (!diagBox) return;
 										if (modErr || !modOut) {
 											diagBox.addClass("is-error");
-											diagBox.setText(
-												`CLI trovata (${binary}, versione: ${versionStr}), ma impossibile elencare i modelli.\nVerifica di aver effettuato l'accesso in Antigravity.`
-											);
+											const rawModErr = `${modStderr || ""} ${modErr?.message || ""}`;
+											const classified = classifyCliError(rawModErr, binary);
+											if (classified.kind === "auth") {
+												diagBox.setText(
+													`CLI trovata (${binary}, versione: ${versionStr}), ma non autenticata.\n${classified.message}`
+												);
+											} else {
+												diagBox.setText(
+													`CLI trovata (${binary}, versione: ${versionStr}), ma impossibile elencare i modelli.\nApri Antigravity ed effettua l'accesso con il tuo account Google.\nDettaglio: ${stripAnsi(rawModErr).trim()}`
+												);
+											}
 											return;
 										}
+
+										const parsedModels: ModelOption[] = [];
 										const lines = stripAnsi(modOut)
 											.split("\n")
 											.map((l) => l.trim())
 											.filter(Boolean);
+
+										for (const line of lines) {
+											const match = line.match(/^(\S+)\s+(.+)$/);
+											if (match) {
+												const id = match[1];
+												const label = match[2].replace(/^Gemini\s+\d+\s+/i, "");
+												parsedModels.push({ id, label });
+											}
+										}
+
+										if (parsedModels.length > 0) {
+											this.plugin.settings.cachedModels = parsedModels;
+											void this.plugin.saveSettings();
+										}
+
 										diagBox.removeClass("is-error");
 										diagBox.setText(
-											`OK — Antigravity CLI pronta\nPercorso: ${binary}\nVersione: ${versionStr}\nModelli disponibili: ${lines.length}`
+											`OK — Antigravity CLI pronta e autenticata\nPercorso: ${binary}\nVersione: ${versionStr}\nModelli disponibili: ${parsedModels.length || lines.length}`
 										);
 									}
 								);
