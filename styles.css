@@ -769,68 +769,63 @@
   resize: none;
 }
 
-/* === Responsive Composer & Model Selector Fix (v1.0.4) === */
-.setting-item-control {
-  display: flex !important;
+/* === Clean Responsive Composer & Model Selector (v1.0.5 - zero important) === */
+.modal.mod-settings .setting-item-control {
+  display: flex;
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
 }
 
-[class*="ag-"][class*="footer"],
-[class*="ag-"][class*="toolbar"],
-[class*="ag-"][class*="controls"],
-[class*="antigravity-"][class*="footer"],
-[class*="antigravity-"][class*="toolbar"],
-[class*="antigravity-"][class*="controls"] {
-  display: flex !important;
-  flex-wrap: nowrap !important;
-  align-items: center !important;
-  justify-content: space-between !important;
-  gap: 6px !important;
+.workspace-leaf-content .ag-chat-container .ag-composer-footer,
+.workspace-leaf-content .ag-chat-container .ag-footer-left {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
   width: 100%;
   min-width: 0;
+  box-sizing: border-box;
 }
 
-[class*="ag-"][class*="left"],
-[class*="antigravity-"][class*="left"],
-[class*="ag-"][class*="pickers"],
-[class*="antigravity-"][class*="pickers"] {
-  display: flex !important;
-  flex-wrap: nowrap !important;
-  align-items: center !important;
-  gap: 6px !important;
-  flex: 1 1 auto !important;
-  min-width: 0 !important;
-  overflow: hidden !important;
+.workspace-leaf-content .ag-chat-container .ag-footer-left,
+.workspace-leaf-content .ag-chat-container .ag-history-meta,
+.workspace-leaf-content .ag-chat-container .ag-meta-actions,
+.workspace-leaf-content .ag-chat-container .ag-msg-meta {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
 }
 
-[class*="ag-"][class*="model"],
-[class*="antigravity-"][class*="model"] {
-  position: relative !important;
-  display: inline-flex !important;
-  align-items: center !important;
-  flex: 1 1 auto !important;
-  min-width: 0 !important;
-  max-width: 100% !important;
+.workspace-leaf-content .ag-chat-container .ag-model-row {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
 }
 
-[class*="ag-"][class*="model"] select,
-[class*="antigravity-"][class*="model"] select,
-select[class*="ag-"],
-select[class*="antigravity-"] {
-  width: 100% !important;
-  min-width: 0 !important;
-  max-width: 100% !important;
-  overflow: hidden !important;
-  text-overflow: ellipsis !important;
-  white-space: nowrap !important;
-  padding-right: 22px !important;
+.workspace-leaf-content .ag-chat-container .ag-model-row select,
+.workspace-leaf-content .ag-chat-container select.ag-model-row {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding-right: 24px;
 }
 
-[class*="ag-"][class*="send"],
-[class*="antigravity-"][class*="send"],
-button[class*="send"] {
-  flex: 0 0 auto !important;
-  margin-left: auto !important;
+.workspace-leaf-content .ag-chat-container .ag-send-btn,
+.workspace-leaf-content .ag-chat-container button.ag-send-btn {
+  flex: 0 0 auto;
+  flex-shrink: 0;
+  margin-left: auto;
 }
