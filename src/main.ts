@@ -977,6 +977,179 @@ export default class AntigravityChatPlugin extends Plugin {
 	}
 }
 
+interface PreparedAttachmentsPayload {
+	promptSection: string;
+	extraDirs: string[];
+}
+
+const TEXT_LIKE_EXTS = new Set([
+	"md", "txt", "csv", "tsv", "json", "jsonl", "xml", "yaml", "yml", "toml",
+	"ini", "env", "log", "sql", "sh", "zsh", "bash", "py", "js", "jsx", "ts",
+	"tsx", "c", "cpp", "cc", "h", "hpp", "java", "rs", "go", "rb", "php",
+	"swift", "kt", "html", "htm", "css", "scss", "tex", "bib", "r", "m", "svg"
+]);
+
+const RICH_DOC_EXTS = new Set(["docx", "doc", "rtf", "odt", "webarchive"]);
+
+function cleanupStaleTempAttachments(): void {
+	try {
+		const tmpDir = pathRaw.join(osRaw.tmpdir(), "ag-obsidian-uploads");
+		if (!fsRaw.existsSync(tmpDir)) return;
+		const now = Date.now();
+		for (const entry of fsRaw.readdirSync(tmpDir)) {
+			const full = pathRaw.join(tmpDir, entry);
+			try {
+				const st = fsRaw.statSync(full);
+				if (st.isFile() && now - st.mtimeMs > 24 * 60 * 60 * 1000) {
+					fsRaw.unlinkSync(full);
+				}
+			} catch {
+				// Ignora singoli file bloccati
+			}
+		}
+	} catch {
+		// Ignora errori directory temp
+	}
+}
+
+function extractTextWithMacTool(filePath: string, ext: string): string {
+	if (getNodeProcess().platform !== "darwin") return "";
+	try {
+		if (RICH_DOC_EXTS.has(ext) && fsRaw.existsSync("/usr/bin/textutil")) {
+			return childProcessRaw.execFileSync(
+				"/usr/bin/textutil",
+				["-convert", "txt", "-stdout", filePath],
+				{ encoding: "utf-8", timeout: 4000, maxBuffer: 2 * 1024 * 1024 }
+			).trim();
+		}
+		if (ext === "pdf" && fsRaw.existsSync("/usr/bin/mdls")) {
+			const raw = childProcessRaw.execFileSync(
+				"/usr/bin/mdls",
+				["-raw", "-name", "kMDItemTextContent", filePath],
+				{ encoding: "utf-8", timeout: 3000, maxBuffer: 2 * 1024 * 1024 }
+			).trim();
+			if (raw && raw !== "(null)") {
+				return raw;
+			}
+		}
+	} catch {
+		// Fallback silenzioso alla lettura diretta da disco
+	}
+	return "";
+}
+
+function prepareAttachedFilesForPrompt(
+	files: { name: string; path: string }[],
+	vaultPath: string
+): PreparedAttachmentsPayload {
+	if (files.length === 0) {
+		return { promptSection: "", extraDirs: [] };
+	}
+
+	const normalizedVault = pathRaw.resolve(vaultPath);
+	const extraDirSet = new Set<string>();
+	const blocks: string[] = [];
+
+	for (const f of files) {
+		const resolvedPath = pathRaw.resolve(f.path);
+		const parentDir = pathRaw.dirname(resolvedPath);
+		if (
+			parentDir !== normalizedVault &&
+			!parentDir.startsWith(normalizedVault + pathRaw.sep) &&
+			fsRaw.existsSync(parentDir)
+		) {
+			extraDirSet.add(parentDir);
+		}
+
+		const ext = pathRaw.extname(f.name).replace(/^\./, "").toLowerCase();
+		let sizeBytes = 0;
+		try {
+			sizeBytes = fsRaw.statSync(resolvedPath).size;
+		} catch {
+			// Ignora se non accessibile
+		}
+
+		if (TEXT_LIKE_EXTS.has(ext) && sizeBytes > 0) {
+			try {
+				const rawText = fsRaw.readFileSync(resolvedPath, "utf-8");
+				if (sizeBytes <= 32768) {
+					blocks.push(
+						`<attached_file name="${f.name}" path="${resolvedPath}" mode="inline">\n${rawText}\n</attached_file>`
+					);
+					continue;
+				}
+				const preview = rawText.slice(0, 12000);
+				blocks.push(
+					`<attached_file name="${f.name}" path="${resolvedPath}" mode="preview" total_bytes="${sizeBytes}">\n${preview}\n...[troncato: leggi il resto direttamente da path se necessario]\n</attached_file>`
+				);
+				continue;
+			} catch {
+				// Fallback a riferimento su disco
+			}
+		}
+
+		if (RICH_DOC_EXTS.has(ext) || ext === "pdf") {
+			const extracted = extractTextWithMacTool(resolvedPath, ext);
+			if (extracted.length > 0) {
+				const clipped =
+					extracted.length > 24000
+						? extracted.slice(0, 24000) + "\n...[testo estratto troncato: file completo su path]"
+						: extracted;
+				blocks.push(
+					`<attached_file name="${f.name}" path="${resolvedPath}" format="${ext}" mode="extracted_text">\n${clipped}\n</attached_file>`
+				);
+				continue;
+			}
+		}
+
+		const sizeLabel = sizeBytes > 0 ? ` (${Math.max(1, Math.round(sizeBytes / 1024))} KB)` : "";
+		blocks.push(
+			`<attached_file name="${f.name}" path="${resolvedPath}" format="${ext || "binary"}" size="${sizeLabel.trim()}" mode="disk_reference" />`
+		);
+	}
+
+	const header =
+		"Attached local files from user's computer (use inline/extracted content directly, or inspect path on disk for binary/full files):";
+	return {
+		promptSection: `${header}\n${blocks.join("\n")}`,
+		extraDirs: Array.from(extraDirSet),
+	};
+}
+
+async function validateChangedFilesSyntax(
+	app: App,
+	changes: VaultChangeEntry[]
+): Promise<string[]> {
+	const warnings: string[] = [];
+	for (const ch of changes) {
+		if (ch.kind === "deleted") continue;
+		const af = app.vault.getAbstractFileByPath(ch.path);
+		if (!(af instanceof TFile)) continue;
+
+		if (af.extension === "canvas") {
+			try {
+				const content = await app.vault.read(af);
+				JSON.parse(content);
+			} catch {
+				warnings.push(`${af.name}: JSON .canvas non valido`);
+			}
+		} else if (af.extension === "md") {
+			try {
+				const content = await app.vault.read(af);
+				if (content.startsWith("---\n") || content.startsWith("---\r\n")) {
+					const rest = content.slice(4);
+					if (!/\r?\n---(?:\r?\n|$)/.test(rest)) {
+						warnings.push(`${af.name}: frontmatter YAML non chiuso`);
+					}
+				}
+			} catch {
+				// Ignora errori di lettura
+			}
+		}
+	}
+	return warnings;
+}
+
 class AntigravityChatView extends ItemView {
 	plugin: AntigravityChatPlugin;
 	private currentSessionId: string | null = null;
@@ -997,6 +1170,9 @@ class AntigravityChatView extends ItemView {
 	private attachedFiles: { name: string; path: string }[] = [];
 	private attachmentsBarEl: HTMLDivElement | null = null;
 	private attachBtnEl: HTMLButtonElement | null = null;
+	private lastSentContextSignature = "";
+	private lastSentConversationId: string | null = null;
+	private streamFlushTimer: number | null = null;
 
 	private lastActiveFile: TFile | null = null;
 	private lastSelectionText = "";
@@ -1961,8 +2137,13 @@ class AntigravityChatView extends ItemView {
 	}
 
 	onClose(): Promise<void> {
+		if (this.streamFlushTimer !== null) {
+			window.clearTimeout(this.streamFlushTimer);
+			this.streamFlushTimer = null;
+		}
 		this.abortRunningProcess();
 		this.sessionComponent.unload();
+		cleanupStaleTempAttachments();
 		return Promise.resolve();
 	}
 
@@ -2179,22 +2360,38 @@ class AntigravityChatView extends ItemView {
 			parts.push(buildOptionalVaultSafetyRules(configDir));
 		}
 
+		const activeSig =
+			this.plugin.settings.includeActiveNote && targetFile
+				? `${targetFile.path}:${targetFile.stat.mtime}:${this.lastSelectionText}`
+				: "none";
+		const sameTurnContext =
+			Boolean(this.conversationId) &&
+			this.conversationId === this.lastSentConversationId &&
+			activeSig === this.lastSentContextSignature;
+
 		if (this.plugin.settings.includeActiveNote && targetFile) {
-			if (targetFile.extension === "md") {
-				parts.push(`Active Obsidian note: "${targetFile.path}".`);
+			if (sameTurnContext) {
+				parts.push(`Active Obsidian file (unchanged since previous turn): "${targetFile.path}".`);
 			} else {
-				parts.push(
-					`Active Obsidian file (.${targetFile.extension}): "${targetFile.path}".`
-				);
-			}
-			if (this.lastSelectionText) {
-				parts.push(
-					`User selected text in the active file:\n"""\n${this.lastSelectionText}\n"""`
-				);
+				if (targetFile.extension === "md") {
+					parts.push(`Active Obsidian note: "${targetFile.path}".`);
+				} else {
+					parts.push(
+						`Active Obsidian file (.${targetFile.extension}): "${targetFile.path}".`
+					);
+				}
+				if (this.lastSelectionText) {
+					parts.push(
+						`<active_selection file="${targetFile.path}">\n${this.lastSelectionText}\n</active_selection>`
+					);
+				}
 			}
 		}
 
-		parts.push(`User request: ${userPrompt}`);
+		this.lastSentContextSignature = activeSig;
+		this.lastSentConversationId = this.conversationId;
+
+		parts.push(`<user_request>\n${userPrompt}\n</user_request>`);
 		return parts.join("\n\n");
 	}
 
@@ -2299,10 +2496,13 @@ class AntigravityChatView extends ItemView {
 
 		let effectivePrompt = fullPrompt;
 		if (this.attachedFiles.length > 0) {
-			const attachedList = this.attachedFiles
-				.map((f) => `- ${f.name}: ${f.path}`)
-				.join("\n");
-			effectivePrompt = `File allegati dal computer dell'utente (leggi ed elabora direttamente questi file dal loro percorso su disco):\n${attachedList}\n\n${fullPrompt}`;
+			const prepared = prepareAttachedFilesForPrompt(this.attachedFiles, vaultPath);
+			for (const extDir of prepared.extraDirs) {
+				extraArgs.push("--add-dir", extDir);
+			}
+			if (prepared.promptSection) {
+				effectivePrompt = `${prepared.promptSection}\n\n${fullPrompt}`;
+			}
 			this.attachedFiles = [];
 			this.renderAttachedFiles();
 		}
@@ -2415,8 +2615,19 @@ class AntigravityChatView extends ItemView {
 								});
 							}
 							streamedText += step.text_delta;
-							streamPreviewEl.setText(streamedText);
-							scrollToBottom(false);
+							if (this.streamFlushTimer === null) {
+								this.streamFlushTimer = window.setTimeout(() => {
+									this.streamFlushTimer = null;
+									if (streamPreviewEl && currentTurn === this.turnCounter) {
+										window.requestAnimationFrame(() => {
+											if (streamPreviewEl && currentTurn === this.turnCounter) {
+												streamPreviewEl.setText(streamedText);
+												scrollToBottom(false);
+											}
+										});
+									}
+								}, 65);
+							}
 						}
 					} else if (
 						stepType &&
@@ -2530,6 +2741,10 @@ class AntigravityChatView extends ItemView {
 					await new Promise((resolve) => window.setTimeout(resolve, 250));
 				}
 
+				if (this.streamFlushTimer !== null) {
+					window.clearTimeout(this.streamFlushTimer);
+					this.streamFlushTimer = null;
+				}
 				const replyText = (finalResultText || streamedText).trim();
 				const elapsedSec = ((Date.now() - startTime) / 1000).toFixed(1);
 
@@ -2580,6 +2795,15 @@ class AntigravityChatView extends ItemView {
 							pill.onclick = () => {
 								new DiffPreviewModal(this.app, ch).open();
 							};
+						}
+						const syntaxWarnings = await validateChangedFilesSyntax(this.app, changes);
+						for (const warnMsg of syntaxWarnings) {
+							const warnPill = changesBox.createSpan({
+								cls: "ag-syntax-warn-pill",
+								text: `⚠ ${warnMsg}`,
+								attr: { title: "Rilevata possibile anomalia sintattica: puoi chiedere a Gemini di correggerla o usare Ripristina." },
+							});
+							void warnPill;
 						}
 					}
 
