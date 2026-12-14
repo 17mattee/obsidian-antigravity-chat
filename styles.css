@@ -769,7 +769,7 @@
   resize: none;
 }
 
-/* === Clean Responsive Composer & Model Selector (v1.0.5 - zero important) === */
+/* === Clean Responsive Composer, Model Selector & Attachments (v1.0.6) === */
 .modal.mod-settings .setting-item-control {
   display: flex;
   align-items: center;
@@ -777,8 +777,11 @@
   gap: 8px;
 }
 
-.workspace-leaf-content .ag-chat-container .ag-composer-footer,
-.workspace-leaf-content .ag-chat-container .ag-footer-left {
+.ag-hidden-file-input {
+  display: none;
+}
+
+.workspace-leaf-content .ag-composer-footer {
   display: flex;
   flex-wrap: nowrap;
   align-items: center;
@@ -789,10 +792,7 @@
   box-sizing: border-box;
 }
 
-.workspace-leaf-content .ag-chat-container .ag-footer-left,
-.workspace-leaf-content .ag-chat-container .ag-history-meta,
-.workspace-leaf-content .ag-chat-container .ag-meta-actions,
-.workspace-leaf-content .ag-chat-container .ag-msg-meta {
+.workspace-leaf-content .ag-footer-left {
   display: flex;
   flex-wrap: nowrap;
   align-items: center;
@@ -802,17 +802,44 @@
   overflow: hidden;
 }
 
-.workspace-leaf-content .ag-chat-container .ag-model-row {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  flex: 1 1 auto;
+.workspace-leaf-content .ag-context-chip {
+  flex: 0 1 auto;
   min-width: 0;
-  max-width: 100%;
+  max-width: 44%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.workspace-leaf-content .ag-chat-container .ag-model-row select,
-.workspace-leaf-content .ag-chat-container select.ag-model-row {
+.workspace-leaf-content .ag-attach-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--background-modifier-border);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.workspace-leaf-content .ag-attach-btn:hover,
+.workspace-leaf-content .ag-attach-btn.is-active {
+  color: var(--text-normal);
+  background: var(--background-modifier-hover);
+  border-color: var(--interactive-accent);
+}
+
+.workspace-leaf-content .ag-model-row {
+  flex: 1 1 88px;
+  min-width: 68px;
+  max-width: 100%;
+  display: flex;
+  align-items: center;
+}
+
+.workspace-leaf-content .ag-model-row .ag-select {
   width: 100%;
   min-width: 0;
   max-width: 100%;
@@ -820,12 +847,61 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  padding-right: 24px;
+  padding-right: 22px;
 }
 
-.workspace-leaf-content .ag-chat-container .ag-send-btn,
-.workspace-leaf-content .ag-chat-container button.ag-send-btn {
+.workspace-leaf-content .ag-send-btn {
   flex: 0 0 auto;
   flex-shrink: 0;
   margin-left: auto;
+}
+
+.workspace-leaf-content .ag-attachments-bar {
+  display: none;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 2px 2px 6px 2px;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.workspace-leaf-content .ag-attachments-bar.has-items {
+  display: flex;
+}
+
+.workspace-leaf-content .ag-attachment-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  background: var(--background-modifier-hover);
+  border: 1px solid var(--background-modifier-border);
+  color: var(--text-normal);
+}
+
+.workspace-leaf-content .ag-attachment-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 170px;
+}
+
+.workspace-leaf-content .ag-attachment-remove {
+  cursor: pointer;
+  opacity: 0.75;
+  padding: 0 2px;
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  color: inherit;
+  font-size: 13px;
+  line-height: 1;
+}
+
+.workspace-leaf-content .ag-attachment-remove:hover {
+  opacity: 1;
+  color: var(--text-error);
 }

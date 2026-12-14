@@ -994,6 +994,9 @@ class AntigravityChatView extends ItemView {
 	private mentionMatches: TFile[] = [];
 	private mentionSelectedIndex = 0;
 	private resetUiCallback: (() => void) | null = null;
+	private attachedFiles: { name: string; path: string }[] = [];
+	private attachmentsBarEl: HTMLDivElement | null = null;
+	private attachBtnEl: HTMLButtonElement | null = null;
 
 	private lastActiveFile: TFile | null = null;
 	private lastSelectionText = "";
@@ -1619,6 +1622,51 @@ class AntigravityChatView extends ItemView {
 			this.updateContextChip();
 		};
 
+		const attachBtn = footerLeft.createEl("button", {
+			cls: "ag-attach-btn",
+		});
+		attachBtn.type = "button";
+		attachBtn.title = "Allega file dal computer (qualsiasi formato)";
+		const attachIcon = attachBtn.createSpan({ cls: "ag-chip-icon" });
+		setIcon(attachIcon, "paperclip");
+		this.attachBtnEl = attachBtn;
+
+		const attachmentsBar = composer.createDiv({ cls: "ag-attachments-bar" });
+		composer.insertBefore(attachmentsBar, footer);
+		this.attachmentsBarEl = attachmentsBar;
+
+		const fileInput = document.createElement("input");
+		fileInput.type = "file";
+		fileInput.multiple = true;
+		fileInput.className = "ag-hidden-file-input";
+		attachBtn.appendChild(fileInput);
+
+		attachBtn.onclick = (e: MouseEvent) => {
+			e.preventDefault();
+			e.stopPropagation();
+			fileInput.value = "";
+			fileInput.click();
+		};
+
+		fileInput.onchange = async () => {
+			const files = Array.from(fileInput.files ?? []);
+			for (const file of files) {
+				let filePath = (file as File & { path?: string }).path ?? "";
+				if (!filePath) {
+					const tmpDir = pathRaw.join(osRaw.tmpdir(), "ag-obsidian-uploads");
+					fsRaw.mkdirSync(tmpDir, { recursive: true });
+					const safeName = `${Date.now()}-${file.name.replace(/[^a-zA-Z0-9._-]/g, "_")}`;
+					filePath = pathRaw.join(tmpDir, safeName);
+					const arrBuf = await file.arrayBuffer();
+					fsRaw.writeFileSync(filePath, new Uint8Array(arrBuf));
+				}
+				if (!this.attachedFiles.some((f) => f.path === filePath)) {
+					this.attachedFiles.push({ name: file.name, path: filePath });
+				}
+			}
+			this.renderAttachedFiles();
+		};
+
 		const modelRow = footerLeft.createDiv({ cls: "ag-model-row" });
 
 		const modelSelect = modelRow.createEl("select", {
@@ -1784,11 +1832,20 @@ class AntigravityChatView extends ItemView {
 		if (!this.modelSelectEl) return;
 		this.modelSelectEl.empty();
 
-		const current = this.plugin.settings.selectedModel;
-		const exists = models.some((m) => m.id === current);
+		const filteredModels = models.filter(
+			(m) => !/(claude|orchestrator)/i.test(m.id) && !/(claude|orchestrator)/i.test(m.label)
+		);
+
+		let current = this.plugin.settings.selectedModel;
+		if (/(claude|orchestrator)/i.test(current)) {
+			current = DEFAULT_MODEL_OPTION.id;
+			this.plugin.settings.selectedModel = current;
+			void this.plugin.saveSettings();
+		}
+		const exists = filteredModels.some((m) => m.id === current);
 		const list = exists
-			? models
-			: [{ id: current, label: formatModelLabel(current) }, ...models];
+			? filteredModels
+			: [{ id: current, label: formatModelLabel(current) }, ...filteredModels];
 
 		for (const m of list) {
 			const opt = this.modelSelectEl.createEl("option", {
@@ -1820,6 +1877,9 @@ class AntigravityChatView extends ItemView {
 					if (match) {
 						const id = match[1];
 						const label = match[2].replace(/^Gemini\s+\d+\s+/i, "");
+						if (/(claude|orchestrator)/i.test(id) || /(claude|orchestrator)/i.test(label)) {
+							continue;
+						}
 						parsedModels.push({ id, label });
 					}
 				}
@@ -1835,6 +1895,45 @@ class AntigravityChatView extends ItemView {
 				}
 			}
 		);
+	}
+
+	private renderAttachedFiles() {
+		if (this.attachBtnEl) {
+			const count = this.attachedFiles.length;
+			this.attachBtnEl.toggleClass("is-active", count > 0);
+			this.attachBtnEl.title =
+				count > 0
+					? `${count} file allegat${count === 1 ? "o" : "i"} (clicca per aggiungerne altri)`
+					: "Allega file dal computer (qualsiasi formato)";
+		}
+		if (!this.attachmentsBarEl) return;
+		this.attachmentsBarEl.empty();
+		if (this.attachedFiles.length === 0) {
+			this.attachmentsBarEl.removeClass("has-items");
+			return;
+		}
+		this.attachmentsBarEl.addClass("has-items");
+		this.attachedFiles.forEach((item, index) => {
+			const chip = this.attachmentsBarEl!.createDiv({ cls: "ag-attachment-chip" });
+			const iconEl = chip.createSpan({ cls: "ag-chip-icon" });
+			setIcon(iconEl, "paperclip");
+			chip.createSpan({
+				cls: "ag-attachment-name",
+				text: item.name,
+				attr: { title: item.path },
+			});
+			const removeBtn = chip.createEl("button", {
+				cls: "ag-attachment-remove",
+				text: "×",
+				attr: { type: "button", "aria-label": "Rimuovi allegato" },
+			});
+			removeBtn.onclick = (e: MouseEvent) => {
+				e.preventDefault();
+				e.stopPropagation();
+				this.attachedFiles.splice(index, 1);
+				this.renderAttachedFiles();
+			};
+		});
 	}
 
 	private updateContextChip() {
@@ -2198,11 +2297,21 @@ class AntigravityChatView extends ItemView {
 		actionBtn.title = "Interrompi";
 		setIcon(actionBtn, "square");
 
+		let effectivePrompt = fullPrompt;
+		if (this.attachedFiles.length > 0) {
+			const attachedList = this.attachedFiles
+				.map((f) => `- ${f.name}: ${f.path}`)
+				.join("\n");
+			effectivePrompt = `File allegati dal computer dell'utente (leggi ed elabora direttamente questi file dal loro percorso su disco):\n${attachedList}\n\n${fullPrompt}`;
+			this.attachedFiles = [];
+			this.renderAttachedFiles();
+		}
+
 		let spawned: { child: TypedChildProcess; cleanup: () => void };
 		try {
 			spawned = spawnAgyProcess(
 				binary,
-				fullPrompt,
+				effectivePrompt,
 				extraArgs,
 				vaultPath,
 				getShellEnv()
