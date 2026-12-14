@@ -1170,6 +1170,7 @@ class AntigravityChatView extends ItemView {
 	private attachedFiles: { name: string; path: string }[] = [];
 	private attachmentsBarEl: HTMLDivElement | null = null;
 	private attachBtnEl: HTMLButtonElement | null = null;
+	private fileInputEl: HTMLInputElement | null = null;
 	private lastSentContextSignature = "";
 	private lastSentConversationId: string | null = null;
 	private streamFlushTimer: number | null = null;
@@ -1231,6 +1232,8 @@ class AntigravityChatView extends ItemView {
 		await this.plugin.saveSettings();
 
 		this.sessionComponent.unload();
+		this.fileInputEl?.remove();
+		this.fileInputEl = null;
 		this.sessionComponent = new Component();
 		this.sessionComponent.load();
 		if (this.resetUiCallback) {
@@ -1815,10 +1818,14 @@ class AntigravityChatView extends ItemView {
 		fileInput.type = "file";
 		fileInput.multiple = true;
 		fileInput.className = "ag-hidden-file-input";
-		attachBtn.appendChild(fileInput);
+		document.body.appendChild(fileInput);
+		this.fileInputEl = fileInput;
+
+		fileInput.onclick = (e: MouseEvent) => {
+			e.stopPropagation();
+		};
 
 		attachBtn.onclick = (e: MouseEvent) => {
-			e.preventDefault();
 			e.stopPropagation();
 			fileInput.value = "";
 			fileInput.click();
@@ -1828,6 +1835,17 @@ class AntigravityChatView extends ItemView {
 			const files = Array.from(fileInput.files ?? []);
 			for (const file of files) {
 				let filePath = (file as File & { path?: string }).path ?? "";
+				if (!filePath) {
+					try {
+						const req = (window as unknown as { require?: (id: string) => unknown }).require;
+						const electronMod = req?.("electron") as
+							| { webUtils?: { getPathForFile?: (f: File) => string } }
+							| undefined;
+						filePath = electronMod?.webUtils?.getPathForFile?.(file) ?? "";
+					} catch {
+						// Fallback se webUtils non disponibile
+					}
+				}
 				if (!filePath) {
 					const tmpDir = pathRaw.join(osRaw.tmpdir(), "ag-obsidian-uploads");
 					fsRaw.mkdirSync(tmpDir, { recursive: true });

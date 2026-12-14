@@ -778,7 +778,13 @@
 }
 
 .ag-hidden-file-input {
-  display: none;
+  position: fixed;
+  left: -9999px;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
 }
 
 .workspace-leaf-content .ag-composer-footer {
