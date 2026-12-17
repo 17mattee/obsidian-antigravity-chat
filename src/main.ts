@@ -1251,6 +1251,7 @@ class AntigravityChatView extends ItemView {
 	private lastSentContextSignature = "";
 	private lastSentConversationId: string | null = null;
 	private streamFlushTimer: number | null = null;
+	private snapshotCache: SnapshotDict = {};
 	private isPreparingTurn = false;
 
 	private lastActiveFile: TFile | null = null;
@@ -1318,6 +1319,7 @@ class AntigravityChatView extends ItemView {
 		await this.plugin.saveSettings();
 
 		this.sessionComponent.unload();
+		this.snapshotCache = {};
 		this.sessionComponent = new Component();
 		this.sessionComponent.load();
 		if (this.resetUiCallback) {
@@ -1451,6 +1453,7 @@ class AntigravityChatView extends ItemView {
 		};
 
 		const exportBtn = controls.createEl("button", { cls: "ag-icon-btn" });
+		exportBtn.setAttr("aria-label", "Esporta conversazione in una nota");
 		exportBtn.type = "button";
 		exportBtn.title = "Salva chat come nota";
 		setIcon(exportBtn, "file-plus");
@@ -1459,11 +1462,13 @@ class AntigravityChatView extends ItemView {
 		};
 
 		const historyBtn = controls.createEl("button", { cls: "ag-icon-btn" });
+		historyBtn.setAttr("aria-label", "Cronologia conversazioni");
 		historyBtn.type = "button";
 		historyBtn.title = "Cronologia chat";
 		setIcon(historyBtn, "history");
 
 		const newChatBtn = controls.createEl("button", { cls: "ag-icon-btn" });
+		newChatBtn.setAttr("aria-label", "Nuova conversazione");
 		newChatBtn.type = "button";
 		newChatBtn.title = "Nuova chat";
 		setIcon(newChatBtn, "plus");
@@ -1477,6 +1482,7 @@ class AntigravityChatView extends ItemView {
 		const scrollBottomBtn = messagesWrap.createEl("button", {
 			cls: "ag-scroll-bottom-btn",
 		});
+		scrollBottomBtn.setAttr("aria-label", "Vai all'ultimo messaggio");
 		scrollBottomBtn.type = "button";
 		scrollBottomBtn.title = "Vai in fondo";
 		setIcon(scrollBottomBtn, "arrow-down");
@@ -1590,6 +1596,7 @@ class AntigravityChatView extends ItemView {
 
 					if (promptToReplay) {
 						const regenBtn = metaActions.createEl("button", { cls: "ag-mini-btn" });
+						regenBtn.setAttr("aria-label", "Rigenera risposta");
 						regenBtn.type = "button";
 						regenBtn.title = "Rigenera risposta";
 						const rgIcon = regenBtn.createSpan();
@@ -1607,6 +1614,7 @@ class AntigravityChatView extends ItemView {
 					}
 
 					const copyBtn = metaActions.createEl("button", { cls: "ag-mini-btn" });
+					copyBtn.setAttr("aria-label", "Copia risposta");
 					copyBtn.type = "button";
 					copyBtn.title = "Copia risposta";
 					const cIcon = copyBtn.createSpan();
@@ -1694,6 +1702,7 @@ class AntigravityChatView extends ItemView {
 				};
 
 				const delBtn = row.createEl("button", { cls: "ag-history-del" });
+				delBtn.setAttr("aria-label", "Elimina conversazione");
 				delBtn.type = "button";
 				delBtn.title = "Elimina chat";
 				delBtn.setText("×");
@@ -1909,6 +1918,7 @@ class AntigravityChatView extends ItemView {
 		const attachBtn = footerLeft.createEl("button", {
 			cls: "ag-attach-btn",
 		});
+		attachBtn.setAttr("aria-label", "Allega file");
 		attachBtn.type = "button";
 		attachBtn.title = "Allega file dal computer (qualsiasi formato)";
 		const attachIcon = attachBtn.createSpan({ cls: "ag-chip-icon" });
@@ -2343,26 +2353,42 @@ class AntigravityChatView extends ItemView {
 			let textContent: string | null = null;
 			let binaryContent: ArrayBuffer | null = null;
 
+			const cached = this.snapshotCache[file.path];
+			const canReuseCache =
+				cached !== undefined &&
+				cached.mtime === file.stat.mtime &&
+				cached.size === file.stat.size;
+
 			if (
 				TEXT_EXTENSIONS.has(ext) &&
 				file.stat.size <= MAX_TEXT_SNAPSHOT_BYTES &&
 				totalBytes + file.stat.size <= MAX_TOTAL_SNAPSHOT_BYTES
 			) {
-				try {
-					textContent = await this.app.vault.cachedRead(file);
+				if (canReuseCache && cached.textContent !== null) {
+					textContent = cached.textContent;
 					totalBytes += file.stat.size;
-				} catch {
-					textContent = null;
+				} else {
+					try {
+						textContent = await this.app.vault.cachedRead(file);
+						totalBytes += file.stat.size;
+					} catch {
+						textContent = null;
+					}
 				}
 			} else if (
 				file.stat.size <= MAX_BINARY_SNAPSHOT_BYTES &&
 				totalBytes + file.stat.size <= MAX_TOTAL_SNAPSHOT_BYTES
 			) {
-				try {
-					binaryContent = await this.app.vault.readBinary(file);
+				if (canReuseCache && cached.binaryContent !== null) {
+					binaryContent = cached.binaryContent;
 					totalBytes += file.stat.size;
-				} catch {
-					binaryContent = null;
+				} else {
+					try {
+						binaryContent = await this.app.vault.readBinary(file);
+						totalBytes += file.stat.size;
+					} catch {
+						binaryContent = null;
+					}
 				}
 			}
 
@@ -2374,6 +2400,7 @@ class AntigravityChatView extends ItemView {
 				binaryContent,
 			};
 		}
+		this.snapshotCache = map;
 		return map;
 	}
 
@@ -3036,6 +3063,7 @@ class AntigravityChatView extends ItemView {
 						const restoreBtn = metaActions.createEl("button", {
 							cls: "ag-mini-btn ag-mini-btn-warn",
 						});
+						restoreBtn.setAttr("aria-label", "Ripristina file modificati");
 						restoreBtn.type = "button";
 						const rIcon = restoreBtn.createSpan();
 						setIcon(rIcon, "rotate-ccw");
@@ -3068,6 +3096,7 @@ class AntigravityChatView extends ItemView {
 					const regenBtn = metaActions.createEl("button", {
 						cls: "ag-mini-btn",
 					});
+					regenBtn.setAttr("aria-label", "Rigenera risposta");
 					regenBtn.type = "button";
 					regenBtn.title = "Rigenera risposta";
 					const rgIcon = regenBtn.createSpan();
@@ -3086,6 +3115,7 @@ class AntigravityChatView extends ItemView {
 					const copyBtn = metaActions.createEl("button", {
 						cls: "ag-mini-btn",
 					});
+					copyBtn.setAttr("aria-label", "Copia risposta");
 					copyBtn.type = "button";
 					copyBtn.title = "Copia risposta";
 					const cIcon = copyBtn.createSpan();
