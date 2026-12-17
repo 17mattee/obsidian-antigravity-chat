@@ -1221,6 +1221,10 @@ class AntigravityChatView extends ItemView {
 
 	public prefillPrompt(text: string, focus = true) {
 		this.syncActiveFileState();
+		this.app.workspace.onLayoutReady(() => {
+			this.syncActiveFileState();
+			this.updateContextChip();
+		});
 		if (!this.textareaEl) return;
 		if (text) {
 			this.textareaEl.value = text;
@@ -1240,6 +1244,10 @@ class AntigravityChatView extends ItemView {
 		this.abortRunningProcess();
 		this.currentSessionId = null;
 		this.conversationId = null;
+		this.lastSentContextSignature = "";
+		this.lastSentConversationId = null;
+		this.attachedFiles = [];
+		this.renderAttachedFiles();
 		this.plugin.settings.activeSessionId = "";
 		await this.plugin.saveSettings();
 
