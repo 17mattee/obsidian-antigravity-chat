@@ -776,6 +776,21 @@ function killProcessTree(child: TypedChildProcess | null) {
 			cpMod.execFile("taskkill", ["/pid", String(child.pid), "/T", "/F"], () => {});
 		} else {
 			child.kill("SIGTERM");
+			const proc = child as TypedChildProcess & {
+				exitCode?: number | null;
+				signalCode?: string | null;
+				once?: (event: string, listener: (...args: unknown[]) => void) => unknown;
+			};
+			const killFallback = window.setTimeout(() => {
+				if (proc.exitCode === null && proc.signalCode === null) {
+					try {
+						child.kill("SIGKILL");
+					} catch {
+						// Processo già terminato
+					}
+				}
+			}, 2000);
+			proc.once?.("close", () => window.clearTimeout(killFallback));
 		}
 	} catch {
 		// Ignora se già terminato
@@ -1846,8 +1861,21 @@ class AntigravityChatView extends ItemView {
 						textarea.setSelectionRange(newPos, newPos);
 						autoResize();
 						new Notice(`Immagine allegata: ${created.name}`);
-					})().catch(() => {});
+					})().catch((err: unknown) => {
+						const msg = err instanceof Error ? err.message : String(err);
+						new Notice(`Errore salvataggio immagine: ${msg}`);
+					});
 					break;
+				} else if (item.kind === "file") {
+					const file = item.getAsFile();
+					if (file) {
+						e.preventDefault();
+						void ingestLocalFiles([file]).catch((err: unknown) => {
+							const msg = err instanceof Error ? err.message : String(err);
+							new Notice(`Errore allegato da appunti: ${msg}`);
+						});
+						break;
+					}
 				}
 			}
 		});
