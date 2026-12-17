@@ -22,6 +22,22 @@ import * as childProcessRaw from "child_process";
 import * as fsRaw from "fs";
 import * as osRaw from "os";
 import * as pathRaw from "path";
+import {
+	parseExcludedFolders,
+	isUserExcludedPath,
+	stripAnsi,
+	formatModelLabel,
+	formatRelativeDate,
+	extractAgyErrorLine,
+	escapePowerShellSingleQuoted,
+	escapeXmlClosingTag,
+} from "./utils";
+import type {
+	StreamJsonStepUpdate,
+	StreamJsonResult,
+	StreamJsonPayload,
+} from "./utils";
+
 
 interface ReadableStreamLike {
 	on(event: "data", listener: (chunk: { toString(encoding?: string): string }) => void): this;
@@ -182,30 +198,6 @@ interface ChatSessionRecord {
 	messages: ChatMessageRecord[];
 }
 
-interface StreamJsonStepUpdate {
-	conversation_id?: unknown;
-	step_type?: unknown;
-	tool_name?: unknown;
-	step_index?: unknown;
-	text_delta?: unknown;
-}
-
-interface StreamJsonResult {
-	conversation_id?: unknown;
-	response?: unknown;
-	status?: unknown;
-	error?: unknown;
-}
-
-interface StreamJsonPayload {
-	conversation_id?: unknown;
-	error?: unknown;
-	short_error?: unknown;
-	event?: unknown;
-	step_update?: StreamJsonStepUpdate;
-	result?: StreamJsonResult;
-}
-
 interface DiffLine {
 	kind: "add" | "del" | "ctx";
 	text: string;
@@ -265,22 +257,6 @@ const DEFAULT_SETTINGS: AntigravitySettings = {
 	sessions: [],
 	activeSessionId: "",
 };
-
-function parseExcludedFolders(raw: string): string[] {
-	return raw
-		.split(",")
-		.map((s) => s.trim().replace(/^\/+|\/+$/g, ""))
-		.filter(Boolean);
-}
-
-function isUserExcludedPath(filePath: string, excludedFolders: string[]): boolean {
-	for (const folder of excludedFolders) {
-		if (filePath === folder || filePath.startsWith(`${folder}/`)) {
-			return true;
-		}
-	}
-	return false;
-}
 
 function computeLineDiff(beforeText: string, afterText: string): DiffLine[] {
 	const a = beforeText.split(/\r?\n/);
@@ -509,11 +485,6 @@ function applyElementStyle(
 	}
 }
 
-function stripAnsi(text: string): string {
-	const ansiRegex = new RegExp(`${String.fromCharCode(0x1b)}\\[[0-9;]*[a-zA-Z]`, "g");
-	return text.replace(ansiRegex, "");
-}
-
 function formatStepLabel(stepType: string, toolName?: string): string {
 	if (toolName) {
 		return `Esecuzione (${toolName})`;
@@ -528,55 +499,6 @@ function formatStepLabel(stepType: string, toolName?: string): string {
 		default:
 			return `Operazione (${stepType})`;
 	}
-}
-
-function formatModelLabel(id: string): string {
-	if (!id) return "Default";
-	const withoutPrefix = id.replace(/^gemini-\d+-/i, "");
-	const parts = withoutPrefix.split("-").filter(Boolean);
-	if (parts.length >= 2) {
-		const base = parts[0].charAt(0).toUpperCase() + parts[0].slice(1);
-		const variant = parts
-			.slice(1)
-			.map((p) =>
-				p.toLowerCase() === "xhigh"
-					? "XHigh"
-					: p.charAt(0).toUpperCase() + p.slice(1)
-			)
-			.join(" ");
-		return `${base} (${variant})`;
-	}
-	return id;
-}
-
-function formatRelativeDate(ts: number): string {
-	const diffMs = Date.now() - ts;
-	const mins = Math.floor(diffMs / 60_000);
-	if (mins < 1) return "adesso";
-	if (mins < 60) return `${mins}m fa`;
-	const hours = Math.floor(mins / 60);
-	if (hours < 24) return `${hours}h fa`;
-	const days = Math.floor(hours / 24);
-	if (days < 7) return `${days}g fa`;
-	return new Date(ts).toLocaleDateString();
-}
-
-function extractAgyErrorLine(line: string): string {
-	const trimmed = line.trim();
-	if (!trimmed.startsWith("AGY_ERROR:")) return "";
-	const jsonPart = trimmed.slice("AGY_ERROR:".length).trim();
-	try {
-		const parsed = JSON.parse(jsonPart) as StreamJsonPayload;
-		if (typeof parsed.short_error === "string" && parsed.short_error.trim()) {
-			return parsed.short_error.trim();
-		}
-		if (typeof parsed.error === "string" && parsed.error.trim()) {
-			return parsed.error.trim();
-		}
-	} catch {
-		return jsonPart;
-	}
-	return "";
 }
 
 function classifyCliError(rawError: string, binary: string): {
@@ -740,10 +662,6 @@ function resolveAgyBinary(configuredPath: string): string {
 
 function needsWindowsShell(binary: string): boolean {
 	return getNodeProcess().platform === "win32" && /\.(cmd|bat)$/i.test(binary);
-}
-
-function escapePowerShellSingleQuoted(value: string): string {
-	return `'${value.replace(/'/g, "''")}'`;
 }
 
 function spawnAgyProcess(
@@ -1089,10 +1007,6 @@ async function extractTextWithMacTool(filePath: string, ext: string): Promise<st
 		}
 	}
 	return "";
-}
-
-function escapeXmlClosingTag(text: string, tagName: string): string {
-	return text.replace(new RegExp(`</${tagName}>`, "gi"), `<\\/${tagName}>`);
 }
 
 async function readTextHeadAsync(filePath: string, maxBytes: number): Promise<string> {

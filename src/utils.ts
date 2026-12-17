@@ -1,0 +1,103 @@
+// Utility pure e tipi StreamJson estratti da src/main.ts (zero dipendenze DOM/Obsidian/Node)
+
+export interface StreamJsonStepUpdate {
+	conversation_id?: unknown;
+	step_type?: unknown;
+	tool_name?: unknown;
+	step_index?: unknown;
+	text_delta?: unknown;
+}
+
+export interface StreamJsonResult {
+	conversation_id?: unknown;
+	response?: unknown;
+	status?: unknown;
+	error?: unknown;
+}
+
+export interface StreamJsonPayload {
+	conversation_id?: unknown;
+	error?: unknown;
+	short_error?: unknown;
+	event?: unknown;
+	step_update?: StreamJsonStepUpdate;
+	result?: StreamJsonResult;
+}
+
+export function parseExcludedFolders(raw: string): string[] {
+	return raw
+		.split(",")
+		.map((s) => s.trim().replace(/^\/+|\/+$/g, ""))
+		.filter(Boolean);
+}
+
+export function isUserExcludedPath(filePath: string, excludedFolders: string[]): boolean {
+	for (const folder of excludedFolders) {
+		if (filePath === folder || filePath.startsWith(`${folder}/`)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+export function stripAnsi(text: string): string {
+	const ansiRegex = new RegExp(`${String.fromCharCode(0x1b)}\\[[0-9;]*[a-zA-Z]`, "g");
+	return text.replace(ansiRegex, "");
+}
+
+export function formatModelLabel(id: string): string {
+	if (!id) return "Default";
+	const withoutPrefix = id.replace(/^gemini-\d+-/i, "");
+	const parts = withoutPrefix.split("-").filter(Boolean);
+	if (parts.length >= 2) {
+		const base = parts[0].charAt(0).toUpperCase() + parts[0].slice(1);
+		const variant = parts
+			.slice(1)
+			.map((p) =>
+				p.toLowerCase() === "xhigh"
+					? "XHigh"
+					: p.charAt(0).toUpperCase() + p.slice(1)
+			)
+			.join(" ");
+		return `${base} (${variant})`;
+	}
+	return id;
+}
+
+export function formatRelativeDate(ts: number): string {
+	const diffMs = Date.now() - ts;
+	const mins = Math.floor(diffMs / 60_000);
+	if (mins < 1) return "adesso";
+	if (mins < 60) return `${mins}m fa`;
+	const hours = Math.floor(mins / 60);
+	if (hours < 24) return `${hours}h fa`;
+	const days = Math.floor(hours / 24);
+	if (days < 7) return `${days}g fa`;
+	return new Date(ts).toLocaleDateString();
+}
+
+export function extractAgyErrorLine(line: string): string {
+	const trimmed = line.trim();
+	if (!trimmed.startsWith("AGY_ERROR:")) return "";
+	const jsonPart = trimmed.slice("AGY_ERROR:".length).trim();
+	try {
+		const parsed = JSON.parse(jsonPart) as StreamJsonPayload;
+		if (typeof parsed.short_error === "string" && parsed.short_error.trim()) {
+			return parsed.short_error.trim();
+		}
+		if (typeof parsed.error === "string" && parsed.error.trim()) {
+			return parsed.error.trim();
+		}
+	} catch {
+		return jsonPart;
+	}
+	return "";
+}
+
+export function escapePowerShellSingleQuoted(value: string): string {
+	return `'${value.replace(/'/g, "''")}'`;
+}
+
+export function escapeXmlClosingTag(text: string, tagName: string): string {
+	return text.replace(new RegExp(`</${tagName}>`, "gi"), `<\\/${tagName}>`);
+}
