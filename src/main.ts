@@ -59,11 +59,30 @@ interface ChildProcessModuleLike {
 	): void;
 }
 
+interface FsFileHandleLike {
+	read(
+		buf: Uint8Array,
+		offset: number,
+		length: number,
+		position: number
+	): Promise<{ bytesRead: number }>;
+	close(): Promise<void>;
+}
+
+interface FsStatsLike {
+	isFile(): boolean;
+	mtimeMs: number;
+	size: number;
+}
+
 interface FsModuleLike {
 	existsSync(p: string): boolean;
 	readdirSync(p: string): string[];
-	writeFileSync(p: string, data: string, encoding: string): void;
+	writeFileSync(p: string, data: string | Uint8Array, encoding?: string): void;
 	unlinkSync(p: string): void;
+	statSync(p: string): FsStatsLike;
+	mkdirSync(p: string, options?: { recursive?: boolean }): void;
+	promises?: { open?(p: string, flags: string): Promise<FsFileHandleLike>; };
 }
 
 interface OsModuleLike {
@@ -73,6 +92,10 @@ interface OsModuleLike {
 
 interface PathModuleLike {
 	join(...paths: string[]): string;
+	resolve(...paths: string[]): string;
+	dirname(p: string): string;
+	extname(p: string): string;
+	sep: string;
 }
 
 interface NodeProcessLike {
@@ -1008,15 +1031,15 @@ const RICH_DOC_EXTS = new Set(["docx", "doc", "rtf", "odt", "webarchive"]);
 
 function cleanupStaleTempAttachments(): void {
 	try {
-		const tmpDir = pathRaw.join(osRaw.tmpdir(), "ag-obsidian-uploads");
-		if (!fsRaw.existsSync(tmpDir)) return;
+		const tmpDir = pathMod.join(osMod.tmpdir(), "ag-obsidian-uploads");
+		if (!fsMod.existsSync(tmpDir)) return;
 		const now = Date.now();
-		for (const entry of fsRaw.readdirSync(tmpDir)) {
-			const full = pathRaw.join(tmpDir, entry);
+		for (const entry of fsMod.readdirSync(tmpDir)) {
+			const full = pathMod.join(tmpDir, entry);
 			try {
-				const st = fsRaw.statSync(full);
+				const st = fsMod.statSync(full);
 				if (st.isFile() && now - st.mtimeMs > 24 * 60 * 60 * 1000) {
-					fsRaw.unlinkSync(full);
+					fsMod.unlinkSync(full);
 				}
 			} catch {
 				// Ignora singoli file bloccati
@@ -1045,14 +1068,14 @@ function runExecFileTextAsync(binary: string, args: string[], timeoutMs: number)
 
 async function extractTextWithMacTool(filePath: string, ext: string): Promise<string> {
 	if (getNodeProcess().platform !== "darwin") return "";
-	if (RICH_DOC_EXTS.has(ext) && fsRaw.existsSync("/usr/bin/textutil")) {
+	if (RICH_DOC_EXTS.has(ext) && fsMod.existsSync("/usr/bin/textutil")) {
 		return await runExecFileTextAsync(
 			"/usr/bin/textutil",
 			["-convert", "txt", "-stdout", filePath],
 			4000
 		);
 	}
-	if (ext === "pdf" && fsRaw.existsSync("/usr/bin/mdls")) {
+	if (ext === "pdf" && fsMod.existsSync("/usr/bin/mdls")) {
 		const raw = await runExecFileTextAsync(
 			"/usr/bin/mdls",
 			["-raw", "-name", "kMDItemTextContent", filePath],
@@ -1070,24 +1093,7 @@ function escapeXmlClosingTag(text: string, tagName: string): string {
 }
 
 async function readTextHeadAsync(filePath: string, maxBytes: number): Promise<string> {
-	const fsPromises = (
-		fsRaw as unknown as {
-			promises?: {
-				open?: (
-					p: string,
-					flags: string
-				) => Promise<{
-					read: (
-						buf: Uint8Array,
-						offset: number,
-						length: number,
-						position: number
-					) => Promise<{ bytesRead: number }>;
-					close: () => Promise<void>;
-				}>;
-			};
-		}
-	).promises;
+	const fsPromises = fsMod.promises;
 	if (!fsPromises?.open) {
 		return "";
 	}
@@ -1109,25 +1115,25 @@ async function prepareAttachedFilesForPrompt(
 		return { promptSection: "", extraDirs: [] };
 	}
 
-	const normalizedVault = pathRaw.resolve(vaultPath);
+	const normalizedVault = pathMod.resolve(vaultPath);
 	const extraDirSet = new Set<string>();
 	const blocks: string[] = [];
 
 	for (const f of files) {
-		const resolvedPath = pathRaw.resolve(f.path);
-		const parentDir = pathRaw.dirname(resolvedPath);
+		const resolvedPath = pathMod.resolve(f.path);
+		const parentDir = pathMod.dirname(resolvedPath);
 		if (
 			parentDir !== normalizedVault &&
-			!parentDir.startsWith(normalizedVault + pathRaw.sep) &&
-			fsRaw.existsSync(parentDir)
+			!parentDir.startsWith(normalizedVault + pathMod.sep) &&
+			fsMod.existsSync(parentDir)
 		) {
 			extraDirSet.add(parentDir);
 		}
 
-		const ext = pathRaw.extname(f.name).replace(/^\./, "").toLowerCase();
+		const ext = pathMod.extname(f.name).replace(/^\./, "").toLowerCase();
 		let sizeBytes = 0;
 		try {
-			sizeBytes = fsRaw.statSync(resolvedPath).size;
+			sizeBytes = fsMod.statSync(resolvedPath).size;
 		} catch {
 			// Ignora se non accessibile
 		}
@@ -1910,11 +1916,11 @@ class AntigravityChatView extends ItemView {
 		composer.insertBefore(attachmentsBar, footer);
 		this.attachmentsBarEl = attachmentsBar;
 
-		const fileInput = document.createElement("input");
-		fileInput.type = "file";
+		const fileInput = document.body.createEl("input", {
+			type: "file",
+			cls: "ag-hidden-file-input",
+		});
 		fileInput.multiple = true;
-		fileInput.className = "ag-hidden-file-input";
-		document.body.appendChild(fileInput);
 		this.fileInputEl = fileInput;
 
 		fileInput.onclick = (e: MouseEvent) => {
@@ -1937,12 +1943,12 @@ class AntigravityChatView extends ItemView {
 					}
 				}
 				if (!filePath) {
-					const tmpDir = pathRaw.join(osRaw.tmpdir(), "ag-obsidian-uploads");
-					fsRaw.mkdirSync(tmpDir, { recursive: true });
+					const tmpDir = pathMod.join(osMod.tmpdir(), "ag-obsidian-uploads");
+					fsMod.mkdirSync(tmpDir, { recursive: true });
 					const safeName = `${Date.now()}-${file.name.replace(/[^a-zA-Z0-9._-]/g, "_")}`;
-					filePath = pathRaw.join(tmpDir, safeName);
+					filePath = pathMod.join(tmpDir, safeName);
 					const arrBuf = await file.arrayBuffer();
-					fsRaw.writeFileSync(filePath, new Uint8Array(arrBuf));
+					fsMod.writeFileSync(filePath, new Uint8Array(arrBuf));
 				}
 				if (!this.attachedFiles.some((f) => f.path === filePath)) {
 					this.attachedFiles.push({ name: file.name, path: filePath });
