@@ -82,7 +82,10 @@ interface FsModuleLike {
 	unlinkSync(p: string): void;
 	statSync(p: string): FsStatsLike;
 	mkdirSync(p: string, options?: { recursive?: boolean }): void;
-	promises?: { open?(p: string, flags: string): Promise<FsFileHandleLike>; };
+	promises?: {
+		open?(p: string, flags: string): Promise<FsFileHandleLike>;
+		writeFile?(p: string, data: Uint8Array): Promise<void>;
+	};
 }
 
 interface OsModuleLike {
@@ -1945,10 +1948,15 @@ class AntigravityChatView extends ItemView {
 				if (!filePath) {
 					const tmpDir = pathMod.join(osMod.tmpdir(), "ag-obsidian-uploads");
 					fsMod.mkdirSync(tmpDir, { recursive: true });
-					const safeName = `${Date.now()}-${file.name.replace(/[^a-zA-Z0-9._-]/g, "_")}`;
+					const rand = Math.random().toString(36).slice(2, 8);
+					const safeName = `${Date.now()}-${rand}-${file.name.replace(/[^a-zA-Z0-9._-]/g, "_")}`;
 					filePath = pathMod.join(tmpDir, safeName);
-					const arrBuf = await file.arrayBuffer();
-					fsMod.writeFileSync(filePath, new Uint8Array(arrBuf));
+					const bytes = new Uint8Array(await file.arrayBuffer());
+					if (fsMod.promises?.writeFile) {
+						await fsMod.promises.writeFile(filePath, bytes);
+					} else {
+						fsMod.writeFileSync(filePath, bytes);
+					}
 				}
 				if (!this.attachedFiles.some((f) => f.path === filePath)) {
 					this.attachedFiles.push({ name: file.name, path: filePath });
