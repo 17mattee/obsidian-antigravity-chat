@@ -1012,36 +1012,48 @@ function cleanupStaleTempAttachments(): void {
 	}
 }
 
-function extractTextWithMacTool(filePath: string, ext: string): string {
+function runExecFileTextAsync(binary: string, args: string[], timeoutMs: number): Promise<string> {
+	return new Promise((resolve) => {
+		try {
+			cpMod.execFile(binary, args, { timeout: timeoutMs }, (err: Error | null, stdout: string) => {
+				if (err || !stdout) {
+					resolve("");
+					return;
+				}
+				resolve(stdout.trim());
+			});
+		} catch {
+			resolve("");
+		}
+	});
+}
+
+async function extractTextWithMacTool(filePath: string, ext: string): Promise<string> {
 	if (getNodeProcess().platform !== "darwin") return "";
-	try {
-		if (RICH_DOC_EXTS.has(ext) && fsRaw.existsSync("/usr/bin/textutil")) {
-			return childProcessRaw.execFileSync(
-				"/usr/bin/textutil",
-				["-convert", "txt", "-stdout", filePath],
-				{ encoding: "utf-8", timeout: 4000, maxBuffer: 2 * 1024 * 1024 }
-			).trim();
+	if (RICH_DOC_EXTS.has(ext) && fsRaw.existsSync("/usr/bin/textutil")) {
+		return await runExecFileTextAsync(
+			"/usr/bin/textutil",
+			["-convert", "txt", "-stdout", filePath],
+			4000
+		);
+	}
+	if (ext === "pdf" && fsRaw.existsSync("/usr/bin/mdls")) {
+		const raw = await runExecFileTextAsync(
+			"/usr/bin/mdls",
+			["-raw", "-name", "kMDItemTextContent", filePath],
+			3000
+		);
+		if (raw && raw !== "(null)") {
+			return raw;
 		}
-		if (ext === "pdf" && fsRaw.existsSync("/usr/bin/mdls")) {
-			const raw = childProcessRaw.execFileSync(
-				"/usr/bin/mdls",
-				["-raw", "-name", "kMDItemTextContent", filePath],
-				{ encoding: "utf-8", timeout: 3000, maxBuffer: 2 * 1024 * 1024 }
-			).trim();
-			if (raw && raw !== "(null)") {
-				return raw;
-			}
-		}
-	} catch {
-		// Fallback silenzioso alla lettura diretta da disco
 	}
 	return "";
 }
 
-function prepareAttachedFilesForPrompt(
+async function prepareAttachedFilesForPrompt(
 	files: { name: string; path: string }[],
 	vaultPath: string
-): PreparedAttachmentsPayload {
+): Promise<PreparedAttachmentsPayload> {
 	if (files.length === 0) {
 		return { promptSection: "", extraDirs: [] };
 	}
@@ -1089,7 +1101,7 @@ function prepareAttachedFilesForPrompt(
 		}
 
 		if (RICH_DOC_EXTS.has(ext) || ext === "pdf") {
-			const extracted = extractTextWithMacTool(resolvedPath, ext);
+			const extracted = await extractTextWithMacTool(resolvedPath, ext);
 			if (extracted.length > 0) {
 				const clipped =
 					extracted.length > 24000
@@ -1232,8 +1244,6 @@ class AntigravityChatView extends ItemView {
 		await this.plugin.saveSettings();
 
 		this.sessionComponent.unload();
-		this.fileInputEl?.remove();
-		this.fileInputEl = null;
 		this.sessionComponent = new Component();
 		this.sessionComponent.load();
 		if (this.resetUiCallback) {
@@ -1825,14 +1835,8 @@ class AntigravityChatView extends ItemView {
 			e.stopPropagation();
 		};
 
-		attachBtn.onclick = (e: MouseEvent) => {
-			e.stopPropagation();
-			fileInput.value = "";
-			fileInput.click();
-		};
-
-		fileInput.onchange = async () => {
-			const files = Array.from(fileInput.files ?? []);
+		const ingestLocalFiles = async (files: File[]) => {
+			if (files.length === 0) return;
 			for (const file of files) {
 				let filePath = (file as File & { path?: string }).path ?? "";
 				if (!filePath) {
@@ -1860,6 +1864,43 @@ class AntigravityChatView extends ItemView {
 			}
 			this.renderAttachedFiles();
 		};
+
+		attachBtn.onclick = (e: MouseEvent) => {
+			e.stopPropagation();
+			if (!fileInput.isConnected) {
+				document.body.appendChild(fileInput);
+			}
+			fileInput.value = "";
+			fileInput.click();
+		};
+
+		fileInput.onchange = async () => {
+			await ingestLocalFiles(Array.from(fileInput.files ?? []));
+		};
+
+		composer.addEventListener("dragover", (e: DragEvent) => {
+			if (e.dataTransfer && Array.from(e.dataTransfer.types).includes("Files")) {
+				e.preventDefault();
+				e.dataTransfer.dropEffect = "copy";
+				composer.addClass("ag-drop-active");
+			}
+		});
+
+		composer.addEventListener("dragleave", (e: DragEvent) => {
+			if (!composer.contains(e.relatedTarget as Node | null)) {
+				composer.removeClass("ag-drop-active");
+			}
+		});
+
+		composer.addEventListener("drop", (e: DragEvent) => {
+			composer.removeClass("ag-drop-active");
+			const dropped = Array.from(e.dataTransfer?.files ?? []);
+			if (dropped.length > 0) {
+				e.preventDefault();
+				e.stopPropagation();
+				void ingestLocalFiles(dropped);
+			}
+		});
 
 		const modelRow = footerLeft.createDiv({ cls: "ag-model-row" });
 
@@ -1896,8 +1937,12 @@ class AntigravityChatView extends ItemView {
 		this.registerDomEvent(document, "selectionchange", () => {
 			const mdView = this.app.workspace.getActiveViewOfType(MarkdownView);
 			if (mdView && mdView.file) {
+				const nextSelection = mdView.editor.getSelection().trim();
+				if (this.lastActiveFile === mdView.file && this.lastSelectionText === nextSelection) {
+					return;
+				}
 				this.lastActiveFile = mdView.file;
-				this.lastSelectionText = mdView.editor.getSelection().trim();
+				this.lastSelectionText = nextSelection;
 				this.updateContextChip();
 			}
 		});
@@ -2161,6 +2206,8 @@ class AntigravityChatView extends ItemView {
 		}
 		this.abortRunningProcess();
 		this.sessionComponent.unload();
+		this.fileInputEl?.remove();
+		this.fileInputEl = null;
 		cleanupStaleTempAttachments();
 		return Promise.resolve();
 	}
@@ -2512,9 +2559,17 @@ class AntigravityChatView extends ItemView {
 		actionBtn.title = "Interrompi";
 		setIcon(actionBtn, "square");
 
+		const turnAttachments = [...this.attachedFiles];
+		const restoreTurnAttachments = () => {
+			if (turnAttachments.length > 0 && this.attachedFiles.length === 0) {
+				this.attachedFiles = [...turnAttachments];
+				this.renderAttachedFiles();
+			}
+		};
+
 		let effectivePrompt = fullPrompt;
-		if (this.attachedFiles.length > 0) {
-			const prepared = prepareAttachedFilesForPrompt(this.attachedFiles, vaultPath);
+		if (turnAttachments.length > 0) {
+			const prepared = await prepareAttachedFilesForPrompt(turnAttachments, vaultPath);
 			for (const extDir of prepared.extraDirs) {
 				extraArgs.push("--add-dir", extDir);
 			}
@@ -2541,6 +2596,7 @@ class AntigravityChatView extends ItemView {
 			}
 			const errMsg = err instanceof Error ? err.message : String(err);
 			const classified = classifyCliError(errMsg, binary);
+			restoreTurnAttachments();
 			this.renderCliError(
 				botBubble,
 				classified,
@@ -2711,6 +2767,7 @@ class AntigravityChatView extends ItemView {
 			this.activeTurnAbort = null;
 			clearLiveStep();
 			const classified = classifyCliError(err.message, binary);
+			restoreTurnAttachments();
 			this.renderCliError(
 				botBubble,
 				classified,
@@ -2919,7 +2976,8 @@ class AntigravityChatView extends ItemView {
 						stderrBuf.trim() ||
 						`Nessuna risposta dalla CLI (exit code ${code ?? "?"}).`;
 					const classified = classifyCliError(rawErr, binary);
-					this.renderCliError(
+					restoreTurnAttachments();
+			this.renderCliError(
 						botBubble,
 						classified,
 						userPrompt,
@@ -2998,7 +3056,7 @@ class AntigravityChatView extends ItemView {
 		const actions = botBubble.createDiv({ cls: "ag-msg-meta" });
 		const btnGroup = actions.createDiv({ cls: "ag-meta-actions" });
 
-		if (classified.kind === "model") {
+		if (classified.kind === "model" || (classified.kind === "quota" && Boolean(this.plugin.settings.selectedModel))) {
 			const defaultModelBtn = btnGroup.createEl("button", {
 				cls: "ag-mini-btn",
 				text: "Usa modello Default",
