@@ -1050,6 +1050,42 @@ async function extractTextWithMacTool(filePath: string, ext: string): Promise<st
 	return "";
 }
 
+function escapeXmlClosingTag(text: string, tagName: string): string {
+	return text.replace(new RegExp(`</${tagName}>`, "gi"), `<\\/${tagName}>`);
+}
+
+async function readTextHeadAsync(filePath: string, maxBytes: number): Promise<string> {
+	const fsPromises = (
+		fsRaw as unknown as {
+			promises?: {
+				open?: (
+					p: string,
+					flags: string
+				) => Promise<{
+					read: (
+						buf: Uint8Array,
+						offset: number,
+						length: number,
+						position: number
+					) => Promise<{ bytesRead: number }>;
+					close: () => Promise<void>;
+				}>;
+			};
+		}
+	).promises;
+	if (!fsPromises?.open) {
+		return "";
+	}
+	const handle = await fsPromises.open(filePath, "r");
+	try {
+		const buffer = new Uint8Array(maxBytes);
+		const { bytesRead } = await handle.read(buffer, 0, maxBytes, 0);
+		return new TextDecoder("utf-8", { fatal: false }).decode(buffer.subarray(0, bytesRead));
+	} finally {
+		await handle.close();
+	}
+}
+
 async function prepareAttachedFilesForPrompt(
 	files: { name: string; path: string }[],
 	vaultPath: string
@@ -1083,18 +1119,22 @@ async function prepareAttachedFilesForPrompt(
 
 		if (TEXT_LIKE_EXTS.has(ext) && sizeBytes > 0) {
 			try {
-				const rawText = fsRaw.readFileSync(resolvedPath, "utf-8");
-				if (sizeBytes <= 32768) {
+				const bytesToRead = Math.min(sizeBytes, 32768);
+				const headText = await readTextHeadAsync(resolvedPath, bytesToRead);
+				if (headText.length > 0) {
+					if (sizeBytes <= 32768) {
+						const safeText = escapeXmlClosingTag(headText, "attached_file");
+						blocks.push(
+							`<attached_file name="${f.name}" path="${resolvedPath}" mode="inline">\n${safeText}\n</attached_file>`
+						);
+						continue;
+					}
+					const preview = escapeXmlClosingTag(headText.slice(0, 12000), "attached_file");
 					blocks.push(
-						`<attached_file name="${f.name}" path="${resolvedPath}" mode="inline">\n${rawText}\n</attached_file>`
+						`<attached_file name="${f.name}" path="${resolvedPath}" mode="preview" total_bytes="${sizeBytes}">\n${preview}\n...[troncato: leggi il resto direttamente da path se necessario]\n</attached_file>`
 					);
 					continue;
 				}
-				const preview = rawText.slice(0, 12000);
-				blocks.push(
-					`<attached_file name="${f.name}" path="${resolvedPath}" mode="preview" total_bytes="${sizeBytes}">\n${preview}\n...[troncato: leggi il resto direttamente da path se necessario]\n</attached_file>`
-				);
-				continue;
 			} catch {
 				// Fallback a riferimento su disco
 			}
@@ -1107,8 +1147,9 @@ async function prepareAttachedFilesForPrompt(
 					extracted.length > 24000
 						? extracted.slice(0, 24000) + "\n...[testo estratto troncato: file completo su path]"
 						: extracted;
+				const safeClipped = escapeXmlClosingTag(clipped, "attached_file");
 				blocks.push(
-					`<attached_file name="${f.name}" path="${resolvedPath}" format="${ext}" mode="extracted_text">\n${clipped}\n</attached_file>`
+					`<attached_file name="${f.name}" path="${resolvedPath}" format="${ext}" mode="extracted_text">\n${safeClipped}\n</attached_file>`
 				);
 				continue;
 			}
@@ -2153,15 +2194,16 @@ class AntigravityChatView extends ItemView {
 					? `${count} file allegat${count === 1 ? "o" : "i"} (clicca per aggiungerne altri)`
 					: "Allega file dal computer (qualsiasi formato)";
 		}
-		if (!this.attachmentsBarEl) return;
-		this.attachmentsBarEl.empty();
+		const barEl = this.attachmentsBarEl;
+		if (!barEl) return;
+		barEl.empty();
 		if (this.attachedFiles.length === 0) {
-			this.attachmentsBarEl.removeClass("has-items");
+			barEl.removeClass("has-items");
 			return;
 		}
-		this.attachmentsBarEl.addClass("has-items");
+		barEl.addClass("has-items");
 		this.attachedFiles.forEach((item, index) => {
-			const chip = this.attachmentsBarEl!.createDiv({ cls: "ag-attachment-chip" });
+			const chip = barEl.createDiv({ cls: "ag-attachment-chip" });
 			const iconEl = chip.createSpan({ cls: "ag-chip-icon" });
 			setIcon(iconEl, "paperclip");
 			chip.createSpan({
@@ -2454,8 +2496,9 @@ class AntigravityChatView extends ItemView {
 					);
 				}
 				if (this.lastSelectionText) {
+					const safeSel = escapeXmlClosingTag(this.lastSelectionText, "active_selection");
 					parts.push(
-						`<active_selection file="${targetFile.path}">\n${this.lastSelectionText}\n</active_selection>`
+						`<active_selection file="${targetFile.path}">\n${safeSel}\n</active_selection>`
 					);
 				}
 			}
@@ -2464,7 +2507,7 @@ class AntigravityChatView extends ItemView {
 		this.lastSentContextSignature = activeSig;
 		this.lastSentConversationId = this.conversationId;
 
-		parts.push(`<user_request>\n${userPrompt}\n</user_request>`);
+		parts.push(`<user_request>\n${escapeXmlClosingTag(userPrompt, "user_request")}\n</user_request>`);
 		return parts.join("\n\n");
 	}
 
@@ -2809,6 +2852,7 @@ class AntigravityChatView extends ItemView {
 
 				if (turnState.aborted) {
 					beforeSnapshot = null;
+					restoreTurnAttachments();
 					const statusMsg = "Generazione interrotta.";
 					botBubble.empty();
 					botBubble.addClass("ag-msg-status");
