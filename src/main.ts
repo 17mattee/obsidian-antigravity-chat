@@ -1227,6 +1227,7 @@ class AntigravityChatView extends ItemView {
 	private lastSentContextSignature = "";
 	private lastSentConversationId: string | null = null;
 	private streamFlushTimer: number | null = null;
+	private isPreparingTurn = false;
 
 	private lastActiveFile: TFile | null = null;
 	private lastSelectionText = "";
@@ -1516,6 +1517,14 @@ class AntigravityChatView extends ItemView {
 
 		const renderStoredSession = async (session: ChatSessionRecord) => {
 			this.abortRunningProcess();
+			if (this.streamFlushTimer !== null) {
+				window.clearTimeout(this.streamFlushTimer);
+				this.streamFlushTimer = null;
+			}
+			this.lastSentContextSignature = "";
+			this.lastSentConversationId = null;
+			this.attachedFiles = [];
+			this.renderAttachedFiles();
 			this.currentSessionId = session.id;
 			this.conversationId = session.conversationId;
 			this.plugin.settings.activeSessionId = session.id;
@@ -2527,6 +2536,21 @@ class AntigravityChatView extends ItemView {
 		actionBtn: HTMLButtonElement,
 		scrollToBottom: (force?: boolean) => void
 	) {
+		if (this.isPreparingTurn) return;
+		this.isPreparingTurn = true;
+		try {
+			await this.runSendMessage(userPrompt, messagesEl, actionBtn, scrollToBottom);
+		} finally {
+			this.isPreparingTurn = false;
+		}
+	}
+
+	private async runSendMessage(
+		userPrompt: string,
+		messagesEl: HTMLElement,
+		actionBtn: HTMLButtonElement,
+		scrollToBottom: (force?: boolean) => void
+	) {
 		const adapter = this.app.vault.adapter;
 		if (!(adapter instanceof FileSystemAdapter)) {
 			new Notice("Vault locale non supportato.");
@@ -2629,6 +2653,12 @@ class AntigravityChatView extends ItemView {
 			}
 			this.attachedFiles = [];
 			this.renderAttachedFiles();
+		}
+
+		if (currentTurn !== this.turnCounter || turnState.aborted) {
+			beforeSnapshot = null;
+			restoreTurnAttachments();
+			return;
 		}
 
 		let spawned: { child: TypedChildProcess; cleanup: () => void };
@@ -2788,9 +2818,16 @@ class AntigravityChatView extends ItemView {
 			}
 		};
 
+		const stdoutDecoder = new TextDecoder("utf-8");
+		const stderrDecoder = new TextDecoder("utf-8");
+
 		child.stdout?.on("data", (chunk) => {
 			if (currentTurn !== this.turnCounter) return;
-			lineBuffer += chunk.toString("utf-8");
+			const decoded =
+				typeof chunk === "string"
+					? chunk
+					: stdoutDecoder.decode(chunk as Uint8Array, { stream: true });
+			lineBuffer += decoded;
 			const lines = lineBuffer.split("\n");
 			lineBuffer = lines.pop() ?? "";
 			for (const l of lines) {
@@ -2800,8 +2837,15 @@ class AntigravityChatView extends ItemView {
 
 		child.stderr?.on("data", (chunk) => {
 			if (currentTurn !== this.turnCounter) return;
-			const textChunk = stripAnsi(chunk.toString("utf-8"));
+			const decodedErr =
+				typeof chunk === "string"
+					? chunk
+					: stderrDecoder.decode(chunk as Uint8Array, { stream: true });
+			const textChunk = stripAnsi(decodedErr);
 			stderrBuf += textChunk;
+			if (stderrBuf.length > 16384) {
+				stderrBuf = stderrBuf.slice(-16384);
+			}
 			for (const errLine of textChunk.split("\n")) {
 				const agyErr = extractAgyErrorLine(errLine);
 				if (agyErr) {
@@ -2844,6 +2888,7 @@ class AntigravityChatView extends ItemView {
 			this.activeTurnAbort = null;
 
 			void (async () => {
+				lineBuffer += stdoutDecoder.decode();
 				if (lineBuffer.trim()) {
 					handleNdjsonLine(lineBuffer);
 				}
