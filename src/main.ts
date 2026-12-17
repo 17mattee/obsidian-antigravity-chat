@@ -33,8 +33,6 @@ import {
 	escapeXmlClosingTag,
 } from "./utils";
 import type {
-	StreamJsonStepUpdate,
-	StreamJsonResult,
 	StreamJsonPayload,
 } from "./utils";
 
