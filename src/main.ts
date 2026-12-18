@@ -31,6 +31,8 @@ import {
 	extractAgyErrorLine,
 	escapePowerShellSingleQuoted,
 	escapeXmlClosingTag,
+	escapeXmlAttr,
+	parseModelsOutput,
 } from "./utils";
 import type {
 	StreamJsonPayload,
@@ -174,6 +176,7 @@ interface VaultChangeEntry {
 	previousText: string | null;
 	currentText: string | null;
 	previousBinary: ArrayBuffer | null;
+	rolledBack?: boolean;
 }
 
 interface SavedChangeSummary {
@@ -358,7 +361,8 @@ class DiffPreviewModal extends Modal {
 		const topbar = contentEl.createDiv({ cls: "ag-diff-topbar" });
 		topbar.createDiv({ cls: "ag-diff-path", text: this.change.path });
 
-		if (this.change.kind !== "deleted") {
+		const existingFile = this.app.vault.getAbstractFileByPath(this.change.path);
+		if (existingFile instanceof TFile) {
 			const openBtn = topbar.createEl("button", {
 				cls: "ag-mini-btn",
 				text: "Apri file",
@@ -371,6 +375,14 @@ class DiffPreviewModal extends Modal {
 		}
 
 		const body = contentEl.createDiv({ cls: "ag-diff-body" });
+
+		if (this.change.rolledBack) {
+			body.createDiv({
+				cls: "ag-diff-line ag-diff-ctx",
+				text: "File già ripristinato allo stato precedente.",
+			});
+			return;
+		}
 
 		if (this.change.kind === "created") {
 			if (this.change.currentText !== null) {
@@ -779,8 +791,7 @@ function getShellEnv(): Record<string, string | undefined> {
 	if (proc.platform === "win32") {
 		return baseEnv;
 	}
-	const extraPath = getExtraUnixDirs().join(":");
-	baseEnv.PATH = `${extraPath}:${envObj.PATH ?? ""}`;
+	baseEnv.PATH = getExtraUnixDirs().join(":");
 	return baseEnv;
 }
 
@@ -873,6 +884,14 @@ export default class AntigravityChatPlugin extends Plugin {
 		);
 
 		this.addSettingTab(new AntigravitySettingTab(this.app, this));
+	}
+
+	syncOpenViewsFromSettings() {
+		for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_ANTIGRAVITY)) {
+			if (leaf.view instanceof AntigravityChatView) {
+				leaf.view.syncFromSettings();
+			}
+		}
 	}
 
 	onunload() {
@@ -1086,6 +1105,9 @@ async function prepareAttachedFilesForPrompt(
 			// Ignora se non accessibile
 		}
 
+		const safeName = escapeXmlAttr(f.name);
+		const safePath = escapeXmlAttr(resolvedPath);
+
 		if (TEXT_LIKE_EXTS.has(ext) && sizeBytes > 0) {
 			try {
 				const bytesToRead = Math.min(sizeBytes, 32768);
@@ -1094,13 +1116,13 @@ async function prepareAttachedFilesForPrompt(
 					if (sizeBytes <= 32768) {
 						const safeText = escapeXmlClosingTag(headText, "attached_file");
 						blocks.push(
-							`<attached_file name="${f.name}" path="${resolvedPath}" mode="inline">\n${safeText}\n</attached_file>`
+							`<attached_file name="${safeName}" path="${safePath}" mode="inline">\n${safeText}\n</attached_file>`
 						);
 						continue;
 					}
 					const preview = escapeXmlClosingTag(headText.slice(0, 12000), "attached_file");
 					blocks.push(
-						`<attached_file name="${f.name}" path="${resolvedPath}" mode="preview" total_bytes="${sizeBytes}">\n${preview}\n...[troncato: leggi il resto direttamente da path se necessario]\n</attached_file>`
+						`<attached_file name="${safeName}" path="${safePath}" mode="preview" total_bytes="${sizeBytes}">\n${preview}\n...[troncato: leggi il resto direttamente da path se necessario]\n</attached_file>`
 					);
 					continue;
 				}
@@ -1118,7 +1140,7 @@ async function prepareAttachedFilesForPrompt(
 						: extracted;
 				const safeClipped = escapeXmlClosingTag(clipped, "attached_file");
 				blocks.push(
-					`<attached_file name="${f.name}" path="${resolvedPath}" format="${ext}" mode="extracted_text">\n${safeClipped}\n</attached_file>`
+					`<attached_file name="${safeName}" path="${safePath}" format="${escapeXmlAttr(ext)}" mode="extracted_text">\n${safeClipped}\n</attached_file>`
 				);
 				continue;
 			}
@@ -1126,7 +1148,7 @@ async function prepareAttachedFilesForPrompt(
 
 		const sizeLabel = sizeBytes > 0 ? ` (${Math.max(1, Math.round(sizeBytes / 1024))} KB)` : "";
 		blocks.push(
-			`<attached_file name="${f.name}" path="${resolvedPath}" format="${ext || "binary"}" size="${sizeLabel.trim()}" mode="disk_reference" />`
+			`<attached_file name="${safeName}" path="${safePath}" format="${escapeXmlAttr(ext || "binary")}" size="${escapeXmlAttr(sizeLabel.trim())}" mode="disk_reference" />`
 		);
 	}
 
@@ -1182,7 +1204,9 @@ class AntigravityChatView extends ItemView {
 	private sessionComponent: Component = new Component();
 	private contextChipEl: HTMLButtonElement | null = null;
 	private chipTextEl: HTMLSpanElement | null = null;
+	private modeSelectEl: HTMLSelectElement | null = null;
 	private modelSelectEl: HTMLSelectElement | null = null;
+	private actionBtnEl: HTMLButtonElement | null = null;
 	private textareaEl: HTMLTextAreaElement | null = null;
 	private historyMenuEl: HTMLDivElement | null = null;
 	private mentionMenuEl: HTMLDivElement | null = null;
@@ -1219,6 +1243,13 @@ class AntigravityChatView extends ItemView {
 		return "bot";
 	}
 
+	public syncFromSettings() {
+		if (this.modeSelectEl) {
+			this.modeSelectEl.value = this.plugin.settings.defaultMode;
+		}
+		this.populateModels([DEFAULT_MODEL_OPTION, ...this.plugin.settings.cachedModels]);
+	}
+
 	public abortRunningProcess() {
 		this.turnCounter++;
 		if (this.activeTurnAbort) {
@@ -1228,6 +1259,9 @@ class AntigravityChatView extends ItemView {
 		if (this.activeProcess) {
 			killProcessTree(this.activeProcess);
 			this.activeProcess = null;
+		}
+		if (this.actionBtnEl) {
+			this.resetButton(this.actionBtnEl);
 		}
 	}
 
@@ -1356,9 +1390,14 @@ class AntigravityChatView extends ItemView {
 			}
 		}
 
-		const created = await this.app.vault.create(targetPath, lines.join("\n"));
-		new Notice(`Conversazione salvata in ${created.name}`);
-		await this.app.workspace.openLinkText(created.path, "", false);
+		try {
+			const created = await this.app.vault.create(targetPath, lines.join("\n"));
+			new Notice(`Conversazione salvata in ${created.name}`);
+			await this.app.workspace.openLinkText(created.path, "", false);
+		} catch (err: unknown) {
+			const msg = err instanceof Error ? err.message : String(err);
+			new Notice(`Errore salvataggio nota: ${msg}`);
+		}
 	}
 
 	async onOpen() {
@@ -1383,6 +1422,7 @@ class AntigravityChatView extends ItemView {
 		const controls = header.createDiv({ cls: "ag-controls" });
 		const modeSelect = controls.createEl("select", { cls: "ag-select" });
 		modeSelect.title = "Modalità agente";
+		this.modeSelectEl = modeSelect;
 		const modes: ModeOption[] = [
 			{ value: "auto", label: "Auto" },
 			{ value: "accept-edits", label: "Edit" },
@@ -1548,7 +1588,7 @@ class AntigravityChatView extends ItemView {
 						setIcon(rgIcon, "refresh-cw");
 						regenBtn.createSpan({ text: "Rigenera" });
 						regenBtn.onclick = () => {
-							if (this.activeProcess) return;
+							if (this.activeProcess || this.isPreparingTurn) return;
 							void this.sendMessage(
 								promptToReplay,
 								messagesEl,
@@ -1566,13 +1606,17 @@ class AntigravityChatView extends ItemView {
 					setIcon(cIcon, "copy");
 					const cLabel = copyBtn.createSpan({ text: "Copia" });
 					copyBtn.onclick = async () => {
-						await navigator.clipboard.writeText(msg.text);
-						setIcon(cIcon, "check");
-						cLabel.setText("Copiato");
-						window.setTimeout(() => {
-							setIcon(cIcon, "copy");
-							cLabel.setText("Copia");
-						}, 1500);
+						try {
+							await navigator.clipboard.writeText(msg.text);
+							setIcon(cIcon, "check");
+							cLabel.setText("Copiato");
+							window.setTimeout(() => {
+								setIcon(cIcon, "copy");
+								cLabel.setText("Copia");
+							}, 1500);
+						} catch {
+							new Notice("Impossibile accedere agli appunti di sistema.");
+						}
 					};
 				} else if (msg.role === "error") {
 					const bw = messagesEl.createDiv({ cls: "ag-msg-bot-wrap" });
@@ -1796,6 +1840,10 @@ class AntigravityChatView extends ItemView {
 			updateMentionMenu();
 		});
 
+		textarea.addEventListener("blur", () => {
+			window.setTimeout(() => closeMentionMenu(), 120);
+		});
+
 		textarea.addEventListener("paste", (e: ClipboardEvent) => {
 			const items = e.clipboardData?.items;
 			if (!items) return;
@@ -1805,11 +1853,12 @@ class AntigravityChatView extends ItemView {
 					e.preventDefault();
 					const blob = item.getAsFile();
 					if (!blob) continue;
-					const ext = item.type.split("/")[1]?.replace("jpeg", "jpg") || "png";
+					const rawSubtype = item.type.split("/")[1]?.split("+")[0] ?? "png";
+					const ext = rawSubtype.replace("jpeg", "jpg").replace(/[^a-z0-9]/gi, "").toLowerCase() || "png";
 					const fileName = `gemini-paste-${Date.now()}.${ext}`;
 					void (async () => {
 						const buffer = await blob.arrayBuffer();
-						const targetPath = this.resolveAttachmentPath(
+						const targetPath = await this.resolvePastedImagePath(
 							fileName,
 							this.lastActiveFile?.path ?? ""
 						);
@@ -2008,6 +2057,7 @@ class AntigravityChatView extends ItemView {
 		actionBtn.type = "button";
 		actionBtn.title = "Invia (Invio)";
 		setIcon(actionBtn, "arrow-up");
+		this.actionBtnEl = actionBtn;
 
 		const initialSession = this.plugin.settings.activeSessionId
 			? this.plugin.settings.sessions.find(
@@ -2039,7 +2089,7 @@ class AntigravityChatView extends ItemView {
 		};
 
 		const triggerSend = () => {
-			if (this.activeProcess) {
+			if (this.activeProcess || this.isPreparingTurn) {
 				this.abortRunningProcess();
 				return;
 			}
@@ -2163,20 +2213,7 @@ class AntigravityChatView extends ItemView {
 			},
 			(err: Error | null, stdout: string) => {
 				if (err || !stdout) return;
-				const parsedModels: ModelOption[] = [];
-				for (const rawLine of stripAnsi(stdout).split("\n")) {
-					const line = rawLine.trim();
-					if (!line || /^fetching\b/i.test(line)) continue;
-					const match = line.match(/^(\S+)\s+(.+)$/);
-					if (match) {
-						const id = match[1];
-						const label = match[2].replace(/^Gemini\s+\d+\s+/i, "");
-						if (/(claude|orchestrator)/i.test(id) || /(claude|orchestrator)/i.test(label)) {
-							continue;
-						}
-						parsedModels.push({ id, label });
-					}
-				}
+				const parsedModels: ModelOption[] = parseModelsOutput(stdout);
 				if (parsedModels.length > 0) {
 					const changed =
 						JSON.stringify(parsedModels) !==
@@ -2456,20 +2493,30 @@ class AntigravityChatView extends ItemView {
 					const folderPath = ch.path.includes("/")
 						? ch.path.slice(0, ch.path.lastIndexOf("/"))
 						: "";
-					if (folderPath && !this.app.vault.getAbstractFileByPath(folderPath)) {
-						await this.app.vault.createFolder(folderPath);
+					if (folderPath) {
+						await this.ensureFolderExists(folderPath);
 					}
+					const existing = this.app.vault.getAbstractFileByPath(ch.path);
 					if (ch.previousText !== null) {
-						await this.app.vault.create(ch.path, ch.previousText);
+						if (existing instanceof TFile) {
+							await this.app.vault.modify(existing, ch.previousText);
+						} else {
+							await this.app.vault.create(ch.path, ch.previousText);
+						}
 						restoredCount++;
 					} else if (ch.previousBinary !== null) {
-						await this.app.vault.createBinary(ch.path, ch.previousBinary);
+						if (existing instanceof TFile) {
+							await this.app.vault.modifyBinary(existing, ch.previousBinary);
+						} else {
+							await this.app.vault.createBinary(ch.path, ch.previousBinary);
+						}
 						restoredCount++;
 					}
 				}
 			} catch (rbErr: unknown) {
 				console.warn("Antigravity rollback warning:", rbErr);
 			} finally {
+				ch.rolledBack = true;
 				ch.previousText = null;
 				ch.currentText = null;
 				ch.previousBinary = null;
@@ -2521,7 +2568,7 @@ class AntigravityChatView extends ItemView {
 				if (this.lastSelectionText) {
 					const safeSel = escapeXmlClosingTag(this.lastSelectionText, "active_selection");
 					parts.push(
-						`<active_selection file="${targetFile.path}">\n${safeSel}\n</active_selection>`
+						`<active_selection file="${escapeXmlAttr(targetFile.path)}">\n${safeSel}\n</active_selection>`
 					);
 				}
 			}
@@ -2587,12 +2634,32 @@ class AntigravityChatView extends ItemView {
 		const mode = this.plugin.settings.defaultMode;
 		const excludedFolders = parseExcludedFolders(this.plugin.settings.excludedFolders);
 
+		actionBtn.removeClass("mod-cta");
+		actionBtn.addClass("is-stop");
+		actionBtn.title = "Interrompi";
+		setIcon(actionBtn, "square");
+
 		if (mode !== "plan") {
 			await this.flushOpenEditors();
+		}
+		if (currentTurn !== this.turnCounter || turnState.aborted) {
+			if (currentTurn === this.turnCounter) {
+				this.activeTurnAbort = null;
+			}
+			this.resetButton(actionBtn);
+			return;
 		}
 
 		let beforeSnapshot: SnapshotDict | null =
 			mode !== "plan" ? await this.captureVaultSnapshot(excludedFolders) : null;
+		if (currentTurn !== this.turnCounter || turnState.aborted) {
+			beforeSnapshot = null;
+			if (currentTurn === this.turnCounter) {
+				this.activeTurnAbort = null;
+			}
+			this.resetButton(actionBtn);
+			return;
+		}
 
 		const fullPrompt = this.buildPromptWithContext(userPrompt, targetFile, mode);
 
@@ -2671,7 +2738,15 @@ class AntigravityChatView extends ItemView {
 
 		if (currentTurn !== this.turnCounter || turnState.aborted) {
 			beforeSnapshot = null;
+			if (currentTurn === this.turnCounter) {
+				this.activeTurnAbort = null;
+			}
 			restoreTurnAttachments();
+			clearLiveStep();
+			botBubble.empty();
+			botBubble.addClass("ag-msg-status");
+			botBubble.setText("Generazione interrotta.");
+			this.resetButton(actionBtn);
 			return;
 		}
 
@@ -3035,9 +3110,10 @@ class AntigravityChatView extends ItemView {
 									: `Ripristina (${restorableChanges.length})`,
 						});
 						restoreBtn.onclick = async () => {
+							if (restoreBtn.disabled) return;
+							restoreBtn.disabled = true;
 							const count = await this.rollbackVaultChanges(restorableChanges);
 							rLabel.setText(`Ripristinati (${count})`);
-							restoreBtn.disabled = true;
 							if (changesBox) {
 								applyElementStyle(changesBox, { opacity: "0.55" });
 							}
@@ -3064,7 +3140,7 @@ class AntigravityChatView extends ItemView {
 					setIcon(rgIcon, "refresh-cw");
 					regenBtn.createSpan({ text: "Rigenera" });
 					regenBtn.onclick = () => {
-						if (this.activeProcess) return;
+						if (this.activeProcess || this.isPreparingTurn) return;
 						void this.sendMessage(
 							userPrompt,
 							messagesEl,
@@ -3084,13 +3160,17 @@ class AntigravityChatView extends ItemView {
 					const cLabel = copyBtn.createSpan({ text: "Copia" });
 
 					copyBtn.onclick = async () => {
-						await navigator.clipboard.writeText(replyText);
-						setIcon(cIcon, "check");
-						cLabel.setText("Copiato");
-						window.setTimeout(() => {
-							setIcon(cIcon, "copy");
-							cLabel.setText("Copia");
-						}, 1500);
+						try {
+							await navigator.clipboard.writeText(replyText);
+							setIcon(cIcon, "check");
+							cLabel.setText("Copiato");
+							window.setTimeout(() => {
+								setIcon(cIcon, "copy");
+								cLabel.setText("Copia");
+							}, 1500);
+						} catch {
+							new Notice("Impossibile accedere agli appunti di sistema.");
+						}
 					};
 
 					await this.appendMessageToSession(userPrompt, {
@@ -3123,6 +3203,31 @@ class AntigravityChatView extends ItemView {
 				scrollToBottom(false);
 			})().catch(() => {});
 		});
+	}
+
+	private async ensureFolderExists(folderPath: string): Promise<void> {
+		const parts = folderPath.split("/").filter(Boolean);
+		let current = "";
+		for (const part of parts) {
+			current = current ? `${current}/${part}` : part;
+			if (!this.app.vault.getAbstractFileByPath(current)) {
+				await this.app.vault.createFolder(current);
+			}
+		}
+	}
+
+	private async resolvePastedImagePath(fileName: string, sourcePath: string): Promise<string> {
+		try {
+			const fm = this.app.fileManager as unknown as {
+				getAvailablePathForAttachment?: (filename: string, sourcePath?: string) => Promise<string>;
+			};
+			if (typeof fm.getAvailablePathForAttachment === "function") {
+				return await fm.getAvailablePathForAttachment(fileName, sourcePath);
+			}
+		} catch {
+			// Fallback al percorso della nota attiva
+		}
+		return this.resolveAttachmentPath(fileName, sourcePath);
 	}
 
 	private resolveAttachmentPath(fileName: string, folderHint: string): string {
@@ -3217,7 +3322,7 @@ class AntigravityChatView extends ItemView {
 		});
 		retryBtn.type = "button";
 		retryBtn.onclick = () => {
-			if (this.activeProcess) return;
+			if (this.activeProcess || this.isPreparingTurn) return;
 			void this.sendMessage(retryPrompt, messagesEl, actionBtn, scrollToBottom);
 		};
 	}
@@ -3275,6 +3380,7 @@ class AntigravitySettingTab extends PluginSettingTab {
 	display(): void {
 		const { containerEl } = this;
 		containerEl.empty();
+		containerEl.addClass("ag-settings-tab");
 
 		new Setting(containerEl)
 			.setName("Antigravity CLI")
@@ -3304,6 +3410,7 @@ class AntigravitySettingTab extends PluginSettingTab {
 					.onChange(async (value) => {
 						this.plugin.settings.defaultMode = value as AgentMode;
 						await this.plugin.saveSettings();
+						this.plugin.syncOpenViewsFromSettings();
 					})
 			);
 
@@ -3402,29 +3509,17 @@ class AntigravitySettingTab extends PluginSettingTab {
 											return;
 										}
 
-										const parsedModels: ModelOption[] = [];
-										const lines = stripAnsi(modOut)
-											.split("\n")
-											.map((l) => l.trim())
-											.filter(Boolean);
-
-										for (const line of lines) {
-											const match = line.match(/^(\S+)\s+(.+)$/);
-											if (match) {
-												const id = match[1];
-												const label = match[2].replace(/^Gemini\s+\d+\s+/i, "");
-												parsedModels.push({ id, label });
-											}
-										}
+										const parsedModels: ModelOption[] = parseModelsOutput(modOut);
 
 										if (parsedModels.length > 0) {
 											this.plugin.settings.cachedModels = parsedModels;
 											void this.plugin.saveSettings();
+											this.plugin.syncOpenViewsFromSettings();
 										}
 
 										diagBox.removeClass("is-error");
 										diagBox.setText(
-											`OK — Antigravity CLI pronta e autenticata\nPercorso: ${binary}\nVersione: ${versionStr}\nModelli disponibili: ${parsedModels.length || lines.length}`
+											`OK — Antigravity CLI pronta e autenticata\nPercorso: ${binary}\nVersione: ${versionStr}\nModelli disponibili: ${parsedModels.length}`
 										);
 									}
 								);

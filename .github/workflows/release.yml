@@ -19,6 +19,7 @@ jobs:
         with:
           node-version: "22"
       - run: npm ci
+      - run: npm test
       - run: npm run build
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v4.2.2

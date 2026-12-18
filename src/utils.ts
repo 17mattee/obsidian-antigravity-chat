@@ -24,6 +24,11 @@ export interface StreamJsonPayload {
 	result?: StreamJsonResult;
 }
 
+export interface ParsedModelOption {
+	id: string;
+	label: string;
+}
+
 export function parseExcludedFolders(raw: string): string[] {
 	const seen = new Set<string>();
 	const out: string[] = [];
@@ -75,6 +80,26 @@ export function formatModelLabel(id: string): string {
 	return id;
 }
 
+export function parseModelsOutput(stdout: string): ParsedModelOption[] {
+	const parsedModels: ParsedModelOption[] = [];
+	const seen = new Set<string>();
+	for (const rawLine of stripAnsi(stdout).split("\n")) {
+		const line = rawLine.trim();
+		if (!line || /^fetching\b/i.test(line)) continue;
+		const match = line.match(/^(\S+)\s+(.+)$/);
+		if (!match) continue;
+		const id = match[1];
+		const label = match[2].replace(/^Gemini\s+\d+(?:\.\d+)?\s+/i, "").trim() || match[2].trim();
+		if (/(claude|orchestrator)/i.test(id) || /(claude|orchestrator)/i.test(label)) {
+			continue;
+		}
+		if (seen.has(id)) continue;
+		seen.add(id);
+		parsedModels.push({ id, label });
+	}
+	return parsedModels;
+}
+
 export function formatRelativeDate(ts: number): string {
 	const diffMs = Date.now() - ts;
 	const mins = Math.floor(diffMs / 60_000);
@@ -111,4 +136,12 @@ export function escapePowerShellSingleQuoted(value: string): string {
 
 export function escapeXmlClosingTag(text: string, tagName: string): string {
 	return text.replace(new RegExp(`</${tagName}>`, "gi"), `<\\/${tagName}>`);
+}
+
+export function escapeXmlAttr(value: string): string {
+	return value
+		.replace(/&/g, "&amp;")
+		.replace(/"/g, "&quot;")
+		.replace(/</g, "&lt;")
+		.replace(/>/g, "&gt;");
 }

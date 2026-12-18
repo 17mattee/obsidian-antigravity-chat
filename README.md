@@ -44,6 +44,6 @@ A lightweight, native-feeling Gemini sidebar agent for **Obsidian Desktop** powe
 
 ## Why `child_process` and `fs` Are Used
 
-- **`child_process`:** Spawns the local Antigravity CLI (`agy`) binary on your machine to run prompts and stream JSON events (`--output-format stream-json`).
-- **`fs`:** Checks local binary paths (`agy` / `agy.exe`) and cleans up child processes on Windows (`taskkill`) when stopping or unloading.
+- **`child_process`:** Spawns the local Antigravity CLI (`agy`) binary on your machine to run prompts and stream JSON events (`--output-format stream-json`), extracts text from attached rich documents via macOS system tools when available, and terminates process trees on Windows (`taskkill`) when stopping or unloading.
+- **`fs`:** Resolves local binary paths (`agy` / `agy.exe`), reads user-attached external files, and manages temporary upload/prompt files in the OS temp directory.
 - **Vault edits & rollback:** Vault reading, writing, and trashing use Obsidian's `Vault` API (`this.app.vault`), with per-turn snapshots so you can revert changes.

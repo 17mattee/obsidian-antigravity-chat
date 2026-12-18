@@ -107,12 +107,38 @@ describe("escapeXmlClosingTag", () => {
 	});
 });
 
+describe("escapeXmlAttr", () => {
+	it("esegue l'escape dei caratteri speciali negli attributi XML", () => {
+		assert.equal(
+			utils.escapeXmlAttr('appunti "esame" & <test>.md'),
+			"appunti &quot;esame&quot; &amp; &lt;test&gt;.md"
+		);
+	});
+});
+
 describe("formatModelLabel", () => {
 	it("formatta gli ID modello standard e gestisce stringhe vuote", () => {
 		assert.equal(utils.formatModelLabel(""), "Default");
 		assert.equal(utils.formatModelLabel("gemini-2.5-pro"), "Gemini (2.5 Pro)");
 		assert.equal(utils.formatModelLabel("gemini-3-flash-xhigh"), "Flash (XHigh)");
 		assert.equal(utils.formatModelLabel("custom"), "custom");
+	});
+});
+
+describe("parseModelsOutput", () => {
+	it("filtra righe fetching, modelli claude/orchestrator e rimuove duplicati", () => {
+		const sample = [
+			"\u001b[90mFetching available models...\u001b[0m",
+			"gemini-3-flash Gemini 3 Flash",
+			"gemini-2.5-pro Gemini 2.5 Pro",
+			"gemini-3-flash Gemini 3 Flash",
+			"claude-sonnet Claude Sonnet",
+			"internal-orchestrator Orchestrator Mode",
+		].join("\n");
+		assert.deepEqual(utils.parseModelsOutput(sample), [
+			{ id: "gemini-3-flash", label: "Flash" },
+			{ id: "gemini-2.5-pro", label: "Pro" },
+		]);
 	});
 });
 
