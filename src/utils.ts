@@ -25,15 +25,26 @@ export interface StreamJsonPayload {
 }
 
 export function parseExcludedFolders(raw: string): string[] {
-	return raw
-		.split(",")
-		.map((s) => s.trim().replace(/^\/+|\/+$/g, ""))
-		.filter(Boolean);
+	const seen = new Set<string>();
+	const out: string[] = [];
+	for (const part of raw.split(",")) {
+		const normalized = part
+			.trim()
+			.replace(/\\/g, "/")
+			.replace(/^\/+|\/+$/g, "");
+		if (!normalized) continue;
+		const key = normalized.toLowerCase();
+		if (seen.has(key)) continue;
+		seen.add(key);
+		out.push(normalized);
+	}
+	return out;
 }
 
 export function isUserExcludedPath(filePath: string, excludedFolders: string[]): boolean {
+	const normalizedPath = filePath.replace(/\\/g, "/");
 	for (const folder of excludedFolders) {
-		if (filePath === folder || filePath.startsWith(`${folder}/`)) {
+		if (normalizedPath === folder || normalizedPath.startsWith(`${folder}/`)) {
 			return true;
 		}
 	}

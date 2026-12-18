@@ -1,6 +1,6 @@
 {
   "name": "obsidian-antigravity-chat",
-  "version": "1.2.9",
+  "version": "1.2.10",
   "description": "Chat integrata nel vault Obsidian tramite Antigravity CLI",
   "main": "main.js",
   "scripts": {

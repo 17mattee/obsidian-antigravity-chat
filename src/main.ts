@@ -500,7 +500,7 @@ function formatStepLabel(stepType: string, toolName?: string): string {
 }
 
 function classifyCliError(rawError: string, binary: string): {
-	kind: "not_found" | "auth" | "quota" | "model" | "generic";
+	kind: "not_found" | "auth" | "network" | "quota" | "model" | "generic";
 	message: string;
 } {
 	const cleaned = stripAnsi(rawError).trim();
@@ -527,6 +527,11 @@ function classifyCliError(rawError: string, binary: string): {
 		lower.includes("login required") ||
 		lower.includes("sign in") ||
 		lower.includes("unauthorized") ||
+		lower.includes("not signed in") ||
+		lower.includes("token expired") ||
+		lower.includes("session expired") ||
+		lower.includes("re-authenticate") ||
+		lower.includes("reauthenticate") ||
 		lower.includes("invalid_grant") ||
 		lower.includes("credentials") ||
 		/\b401\b/.test(lower)
@@ -561,6 +566,29 @@ function classifyCliError(rawError: string, binary: string): {
 		return {
 			kind: "model",
 			message: `Il modello selezionato non è disponibile per il tuo account attuale.\nClicca su "Usa modello Default" qui sotto per ripristinare il modello predefinito.\n\nDettaglio: ${cleaned}`,
+		};
+	}
+
+	if (
+		lower.includes("enotfound") ||
+		lower.includes("eai_again") ||
+		lower.includes("econnrefused") ||
+		lower.includes("econnreset") ||
+		lower.includes("etimedout") ||
+		lower.includes("enetunreach") ||
+		lower.includes("ehostunreach") ||
+		lower.includes("network is unreachable") ||
+		lower.includes("network error") ||
+		lower.includes("fetch failed") ||
+		lower.includes("unable to resolve host") ||
+		lower.includes("offline")
+	) {
+		return {
+			kind: "network",
+			message: `Connessione assente o instabile verso Antigravity.
+Controlla la connessione Internet e riprova.
+
+Dettaglio: ${cleaned}`,
 		};
 	}
 
@@ -3123,7 +3151,7 @@ class AntigravityChatView extends ItemView {
 	private renderCliError(
 		botBubble: HTMLElement,
 		classified: {
-			kind: "not_found" | "auth" | "quota" | "model" | "generic";
+			kind: "not_found" | "auth" | "network" | "quota" | "model" | "generic";
 			message: string;
 		},
 		retryPrompt: string,
@@ -3340,6 +3368,10 @@ class AntigravitySettingTab extends PluginSettingTab {
 											if (classified.kind === "auth") {
 												diagBox.setText(
 													`CLI trovata (${binary}, versione: ${versionStr}), ma non autenticata.\n${classified.message}`
+												);
+											} else if (classified.kind === "network") {
+												diagBox.setText(
+													`CLI trovata (${binary}, versione: ${versionStr}), ma nessuna connessione di rete.\n${classified.message}`
 												);
 											} else {
 												diagBox.setText(
