@@ -719,16 +719,21 @@ function spawnAgyProcess(
 			tmpPromptPath
 		)} -Raw -Encoding UTF8; & ${escapePowerShellSingleQuoted(binary)} '-p' $p ${psArgs}`;
 
-		const child = cpMod.spawn(
-			"powershell.exe",
-			["-NoProfile", "-NonInteractive", "-Command", psCommand],
-			{
-				cwd,
-				env,
-				stdio: ["ignore", "pipe", "pipe"],
-			}
-		);
-		return { child, cleanup };
+		try {
+			const child = cpMod.spawn(
+				"powershell.exe",
+				["-NoProfile", "-NonInteractive", "-Command", psCommand],
+				{
+					cwd,
+					env,
+					stdio: ["ignore", "pipe", "pipe"],
+				}
+			);
+			return { child, cleanup };
+		} catch (err) {
+			cleanup();
+			throw err;
+		}
 	}
 
 	const child = cpMod.spawn(binary, ["-p", promptText, ...extraArgs], {
@@ -1154,7 +1159,7 @@ async function validateChangedFilesSyntax(
 			try {
 				const content = await app.vault.read(af);
 				if (content.startsWith("---\n") || content.startsWith("---\r\n")) {
-					const rest = content.slice(4);
+					const rest = content.slice(content.startsWith("---\r\n") ? 5 : 4);
 					if (!/\r?\n---(?:\r?\n|$)/.test(rest)) {
 						warnings.push(`${af.name}: frontmatter YAML non chiuso`);
 					}
@@ -2829,6 +2834,8 @@ class AntigravityChatView extends ItemView {
 
 		const stdoutDecoder = new TextDecoder("utf-8");
 		const stderrDecoder = new TextDecoder("utf-8");
+		let stderrLineBuffer = "";
+		let settled = false;
 
 		child.stdout?.on("data", (chunk) => {
 			if (currentTurn !== this.turnCounter) return;
@@ -2855,7 +2862,10 @@ class AntigravityChatView extends ItemView {
 			if (stderrBuf.length > 16384) {
 				stderrBuf = stderrBuf.slice(-16384);
 			}
-			for (const errLine of textChunk.split("\n")) {
+			stderrLineBuffer += textChunk;
+			const errLines = stderrLineBuffer.split("\n");
+			stderrLineBuffer = errLines.pop() ?? "";
+			for (const errLine of errLines) {
 				const agyErr = extractAgyErrorLine(errLine);
 				if (agyErr) {
 					errorText = agyErr;
@@ -2864,6 +2874,8 @@ class AntigravityChatView extends ItemView {
 		});
 
 		child.on("error", (err: Error) => {
+			if (settled) return;
+			settled = true;
 			window.clearTimeout(killTimer);
 			cleanup();
 			beforeSnapshot = null;
@@ -2888,6 +2900,8 @@ class AntigravityChatView extends ItemView {
 		});
 
 		child.on("close", (code: number | null) => {
+			if (settled) return;
+			settled = true;
 			window.clearTimeout(killTimer);
 			cleanup();
 			if (currentTurn !== this.turnCounter) {
@@ -2900,6 +2914,13 @@ class AntigravityChatView extends ItemView {
 				lineBuffer += stdoutDecoder.decode();
 				if (lineBuffer.trim()) {
 					handleNdjsonLine(lineBuffer);
+				}
+				stderrLineBuffer += stripAnsi(stderrDecoder.decode());
+				if (stderrLineBuffer.trim()) {
+					const agyErr = extractAgyErrorLine(stderrLineBuffer);
+					if (agyErr) {
+						errorText = agyErr;
+					}
 				}
 				clearLiveStep();
 				this.resetButton(actionBtn, child);
