@@ -1,7 +1,13 @@
 // Utility pure e tipi StreamJson estratti da src/main.ts (zero dipendenze DOM/Obsidian/Node)
 
+export interface StreamJsonInit {
+	conversation_id?: unknown;
+	model?: unknown;
+}
+
 export interface StreamJsonStepUpdate {
 	conversation_id?: unknown;
+	model?: unknown;
 	step_type?: unknown;
 	tool_name?: unknown;
 	step_index?: unknown;
@@ -10,6 +16,7 @@ export interface StreamJsonStepUpdate {
 
 export interface StreamJsonResult {
 	conversation_id?: unknown;
+	model?: unknown;
 	response?: unknown;
 	status?: unknown;
 	error?: unknown;
@@ -17,9 +24,11 @@ export interface StreamJsonResult {
 
 export interface StreamJsonPayload {
 	conversation_id?: unknown;
+	model?: unknown;
 	error?: unknown;
 	short_error?: unknown;
 	event?: unknown;
+	init?: StreamJsonInit;
 	step_update?: StreamJsonStepUpdate;
 	result?: StreamJsonResult;
 }
@@ -79,7 +88,7 @@ export function stripAnsi(text: string): string {
 
 export function formatModelLabel(id: string): string {
 	if (!id) return "Default";
-	const withoutPrefix = id.replace(/^gemini-\d+-/i, "");
+	const withoutPrefix = id.replace(/^gemini-\d+(?:\.\d+)?-/i, "");
 	const parts = withoutPrefix.split("-").filter(Boolean);
 	if (parts.length >= 2) {
 		const base = parts[0].charAt(0).toUpperCase() + parts[0].slice(1);
@@ -96,24 +105,98 @@ export function formatModelLabel(id: string): string {
 	return id;
 }
 
+function getModelFamilyAndRank(model: ParsedModelOption): { family: string; rank: number } {
+	const lowerId = model.id.toLowerCase().replace(/^gemini-\d+(?:\.\d+)?-/, "");
+	const lowerLabel = model.label.toLowerCase();
+	const family = lowerId.split("-")[0] || lowerLabel.split(/\s+/)[0] || lowerId;
+	let rank = 50;
+	if (/(?:^|-|\()low(?:\)|$)/.test(lowerId) || /\(low\)/.test(lowerLabel)) {
+		rank = 10;
+	} else if (/(?:^|-|\()medium(?:\)|$)/.test(lowerId) || /\(medium\)/.test(lowerLabel)) {
+		rank = 20;
+	} else if (/(?:^|-|\()xhigh(?:\)|$)/.test(lowerId) || /\(xhigh\)/.test(lowerLabel)) {
+		rank = 40;
+	} else if (/(?:^|-|\()high(?:\)|$)/.test(lowerId) || /\(high\)/.test(lowerLabel)) {
+		rank = 30;
+	}
+	return { family, rank };
+}
+
 export function parseModelsOutput(stdout: string): ParsedModelOption[] {
 	const parsedModels: ParsedModelOption[] = [];
 	const seen = new Set<string>();
+	const familyOrder = new Map<string, number>();
+
 	for (const rawLine of stripAnsi(stdout).split("\n")) {
 		const line = rawLine.trim();
 		if (!line || /^fetching\b/i.test(line)) continue;
 		const match = line.match(/^(\S+)\s+(.+)$/);
 		if (!match) continue;
 		const id = match[1];
-		const label = match[2].replace(/^Gemini\s+\d+(?:\.\d+)?\s+/i, "").trim() || match[2].trim();
-		if (/(claude|orchestrator)/i.test(id) || /(claude|orchestrator)/i.test(label)) {
+		const rawLabel = match[2].trim();
+		const isGemini = /^gemini-/i.test(id) || /^gemini\b/i.test(rawLabel);
+		if (!isGemini) continue;
+		if (/(claude|orchestrator)/i.test(id) || /(claude|orchestrator)/i.test(rawLabel)) {
 			continue;
 		}
 		if (seen.has(id)) continue;
 		seen.add(id);
-		parsedModels.push({ id, label });
+		const label = rawLabel.replace(/^Gemini\s+\d+(?:\.\d+)?\s+/i, "").trim() || rawLabel;
+		const entry = { id, label };
+		const { family } = getModelFamilyAndRank(entry);
+		if (!familyOrder.has(family)) {
+			familyOrder.set(family, familyOrder.size);
+		}
+		parsedModels.push(entry);
 	}
-	return parsedModels;
+
+	return parsedModels.sort((a, b) => {
+		const ma = getModelFamilyAndRank(a);
+		const mb = getModelFamilyAndRank(b);
+		const fa = familyOrder.get(ma.family) ?? 999;
+		const fb = familyOrder.get(mb.family) ?? 999;
+		if (fa !== fb) return fa - fb;
+		if (ma.rank !== mb.rank) return ma.rank - mb.rank;
+		return a.label.localeCompare(b.label);
+	});
+}
+
+export function parseModelFilterPatterns(raw: string): string[] {
+	return Array.from(
+		new Set(
+			raw
+				.split(",")
+				.map((p) => p.trim().toLowerCase())
+				.filter(Boolean)
+		)
+	);
+}
+
+export function filterVisibleModels(
+	models: ParsedModelOption[],
+	unavailableIds: string[],
+	hiddenRaw: string
+): ParsedModelOption[] {
+	const unavailableSet = new Set(unavailableIds.map((id) => id.toLowerCase()));
+	const hiddenPatterns = parseModelFilterPatterns(hiddenRaw);
+
+	return models.filter((m) => {
+		if (!m.id) return true;
+		const idLower = m.id.toLowerCase();
+		const labelLower = m.label.toLowerCase();
+		if (/(claude|orchestrator)/i.test(idLower) || /(claude|orchestrator)/i.test(labelLower)) {
+			return false;
+		}
+		if (unavailableSet.has(idLower)) {
+			return false;
+		}
+		for (const pat of hiddenPatterns) {
+			if (idLower.includes(pat) || labelLower.includes(pat)) {
+				return false;
+			}
+		}
+		return true;
+	});
 }
 
 export function compareSemverDesc(a: string, b: string): number {
@@ -333,11 +416,20 @@ export function classifyCliError(
 		(lower.includes("not found") ||
 			lower.includes("not supported") ||
 			lower.includes("unavailable") ||
-			lower.includes("invalid"))
+			lower.includes("not available") ||
+			lower.includes("not allowed") ||
+			lower.includes("invalid") ||
+			lower.includes("plan") ||
+			lower.includes("tier") ||
+			lower.includes("subscription") ||
+			lower.includes("entitlement") ||
+			lower.includes("upgrade") ||
+			lower.includes("permission") ||
+			lower.includes("access denied"))
 	) {
 		return {
 			kind: "model",
-			message: `Il modello selezionato non è disponibile per il tuo account attuale.\nClicca su "Usa modello Default" qui sotto per ripristinare il modello predefinito.\n\nDettaglio: ${cleaned}`,
+			message: `Il modello selezionato non è disponibile per il tuo piano o account attuale ed è stato nascosto dal menu.\nIl plugin è stato riportato su Default: clicca su "Riprova" per continuare.\n\nDettaglio: ${cleaned}`,
 		};
 	}
 

@@ -103,21 +103,39 @@ describe("escapeXmlClosingTag e escapeXmlAttr", () => {
 	});
 });
 
-describe("formatModelLabel e parseModelsOutput", () => {
-	it("formatta ID modello e filtra output CLI (anche CRLF Windows)", () => {
-		assert.equal(utils.formatModelLabel(""), "Default");
-		assert.equal(utils.formatModelLabel("gemini-3-flash-xhigh"), "Flash (XHigh)");
+describe("parseModelsOutput e filterVisibleModels", () => {
+	it("mantiene solo Gemini, esclude claude/orchestrator e ordina Low->Medium->High->XHigh", () => {
 		const sample = [
-			"\u001b[90mFetching available models...\u001b[0m",
-			"gemini-3-flash Gemini 3 Flash",
-			"gemini-2.5-pro Gemini 2.5 Pro",
-			"gemini-3-flash Gemini 3 Flash",
-			"claude-sonnet Claude Sonnet",
-			"internal-orchestrator Orchestrator Mode",
+			"gemini-4-neon-high\tGemini 4 Neon (High)",
+			"gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)",
+			"gemini-4-neon-low\tGemini 4 Neon (Low)",
+			"gemini-4-neon-medium\tGemini 4 Neon (Medium)",
+			"gemini-4-carbon-high\tGemini 4 Carbon (High)",
+			"gemini-4-carbon-low\tGemini 4 Carbon (Low)",
+			"gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
+			"claude-opus-5-5-high\tClaude Opus 5.5 (High)",
+			"other-vendor-1\tOther Vendor",
 		].join("\r\n");
-		assert.deepEqual(utils.parseModelsOutput(sample), [
-			{ id: "gemini-3-flash", label: "Flash" },
-			{ id: "gemini-2.5-pro", label: "Pro" },
+
+		const parsed = utils.parseModelsOutput(sample);
+		assert.deepEqual(parsed.map((m) => m.id), [
+			"gemini-4-neon-low",
+			"gemini-4-neon-medium",
+			"gemini-4-neon-high",
+			"gemini-4-neon-xhigh",
+			"gemini-4-carbon-low",
+			"gemini-4-carbon-high",
+		]);
+
+		const visible = utils.filterVisibleModels(
+			[{ id: "", label: "Default" }, ...parsed],
+			["gemini-4-neon-xhigh"],
+			"neon"
+		);
+		assert.deepEqual(visible.map((m) => m.id), [
+			"",
+			"gemini-4-carbon-low",
+			"gemini-4-carbon-high",
 		]);
 	});
 });
@@ -148,14 +166,14 @@ describe("computeLineDiff", () => {
 });
 
 describe("classifyCliError", () => {
-	it("distingue CLI mancante, conversazione scaduta, auth, quota, modello e rete", () => {
+	it("distingue CLI mancante, conversazione scaduta, auth, quota, modello/piano e rete", () => {
 		assert.equal(utils.classifyCliError("spawn agy ENOENT", "agy", true).kind, "not_found");
 		assert.equal(utils.classifyCliError("file not found", "agy", true).kind, "not_found");
 		assert.equal(utils.classifyCliError("file not found", "agy", false).kind, "generic");
 		assert.equal(utils.classifyCliError("conversation id not found", "agy").kind, "conversation");
 		assert.equal(utils.classifyCliError("HTTP 401 unauthorized", "agy").kind, "auth");
 		assert.equal(utils.classifyCliError("RESOURCE_EXHAUSTED 429", "agy").kind, "quota");
-		assert.equal(utils.classifyCliError("model xyz not supported", "agy").kind, "model");
+		assert.equal(utils.classifyCliError("model requires Ultra plan", "agy").kind, "model");
 		assert.equal(utils.classifyCliError("getaddrinfo ENOTFOUND", "agy").kind, "network");
 	});
 });
