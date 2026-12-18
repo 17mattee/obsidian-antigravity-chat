@@ -140,8 +140,7 @@ interface ObsidianSettingDefinition {
 
 function getNodeProcess(): NodeProcessLike {
 	const w = window as unknown as { process?: NodeProcessLike };
-	const g = globalThis as unknown as { process?: NodeProcessLike };
-	return w.process ?? g.process ?? {};
+	return w.process ?? {};
 }
 
 const cpMod = childProcessRaw as unknown as ChildProcessModuleLike;
@@ -451,7 +450,7 @@ function expandHomePath(rawPath: string): string {
 	if (trimmed === "~") {
 		return osMod.homedir();
 	}
-	if (/^~[\/]/.test(trimmed)) {
+	if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
 		return pathMod.join(osMod.homedir(), trimmed.slice(2));
 	}
 	return trimmed;
@@ -839,7 +838,6 @@ export default class AntigravityChatPlugin extends Plugin {
 		}
 
 		if (leaf) {
-			await workspace.revealLeaf(leaf);
 			workspace.setActiveLeaf(leaf, { focus: true });
 			if (leaf.view instanceof AntigravityChatView) {
 				return leaf.view;
