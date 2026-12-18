@@ -33,6 +33,23 @@ export interface StreamJsonPayload {
 	result?: StreamJsonResult;
 }
 
+export interface ParsedNdjsonEvent {
+	conversationId?: string;
+	model?: string;
+	errorText?: string;
+	stepUpdate?: {
+		stepType: string;
+		toolName?: string;
+		stepIndex: number | null;
+		textDelta?: string;
+	};
+	result?: {
+		response?: string;
+		status?: string;
+		error?: string;
+	};
+}
+
 export interface ParsedModelOption {
 	id: string;
 	label: string;
@@ -46,6 +63,40 @@ export interface DiffLine {
 export interface ClassifiedCliError {
 	kind: "not_found" | "auth" | "network" | "quota" | "model" | "conversation" | "generic";
 	message: string;
+}
+
+export interface SanitizedChangeSummary {
+	path: string;
+	kind: "created" | "modified" | "deleted";
+}
+
+export interface SanitizedChatMessage {
+	role: "user" | "assistant" | "error" | "status";
+	text: string;
+	elapsedSec?: string;
+	changes?: SanitizedChangeSummary[];
+}
+
+export interface SanitizedChatSession {
+	id: string;
+	title: string;
+	conversationId: string | null;
+	updatedAt: number;
+	messages: SanitizedChatMessage[];
+}
+
+export interface SanitizedPluginSettings {
+	binaryPath: string;
+	defaultMode: "plan" | "accept-edits" | "auto";
+	selectedModel: string;
+	includeActiveNote: boolean;
+	vaultSafetyGuard: boolean;
+	excludedFolders: string;
+	hiddenModels: string;
+	unavailableModels: string[];
+	cachedModels: ParsedModelOption[];
+	sessions: SanitizedChatSession[];
+	activeSessionId: string;
 }
 
 export function parseExcludedFolders(raw: string): string[] {
@@ -199,6 +250,226 @@ export function filterVisibleModels(
 	});
 }
 
+export function consumeNdjsonChunk(
+	buffer: string,
+	chunk: string
+): { lines: string[]; remainder: string } {
+	const combined = buffer + chunk;
+	const lines = combined.split(/\r?\n/);
+	const remainder = lines.pop() ?? "";
+	return { lines, remainder };
+}
+
+export function parseNdjsonLine(rawLine: string): ParsedNdjsonEvent | null {
+	const line = stripAnsi(rawLine).trim();
+	if (!line) return null;
+
+	const agyErr = extractAgyErrorLine(line);
+	if (agyErr) {
+		return { errorText: agyErr };
+	}
+
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(line);
+	} catch {
+		return null;
+	}
+
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+		return null;
+	}
+
+	const obj = parsed as StreamJsonPayload;
+	const out: ParsedNdjsonEvent = {};
+
+	const convId =
+		obj.conversation_id ??
+		obj.init?.conversation_id ??
+		obj.step_update?.conversation_id ??
+		obj.result?.conversation_id;
+	if (typeof convId === "string" && convId) {
+		out.conversationId = convId;
+	}
+
+	const evModel =
+		obj.result?.model ??
+		obj.init?.model ??
+		obj.step_update?.model ??
+		obj.model;
+	if (typeof evModel === "string" && evModel.trim()) {
+		out.model = evModel.trim();
+	}
+
+	if (typeof obj.short_error === "string" && obj.short_error) {
+		out.errorText = obj.short_error;
+	} else if (typeof obj.error === "string" && obj.error) {
+		out.errorText = obj.error;
+	}
+
+	const eventName = typeof obj.event === "string" ? obj.event : "";
+
+	if (eventName === "step_update" && obj.step_update && typeof obj.step_update === "object") {
+		const step = obj.step_update;
+		out.stepUpdate = {
+			stepType: typeof step.step_type === "string" ? step.step_type : "",
+			toolName: typeof step.tool_name === "string" ? step.tool_name : undefined,
+			stepIndex: typeof step.step_index === "number" ? step.step_index : null,
+			textDelta: typeof step.text_delta === "string" ? step.text_delta : undefined,
+		};
+	} else if (eventName === "result" && obj.result && typeof obj.result === "object") {
+		const res = obj.result;
+		const response =
+			typeof res.response === "string" && res.response.trim()
+				? res.response.trim()
+				: undefined;
+		const status = typeof res.status === "string" ? res.status : undefined;
+		const resErr = typeof res.error === "string" && res.error ? res.error : undefined;
+		out.result = { response, status, error: resErr };
+		if (status && status !== "SUCCESS" && !response) {
+			out.errorText = resErr ?? `Stato CLI: ${status}`;
+		}
+	}
+
+	return out;
+}
+
+export function sanitizePluginSettings(
+	raw: unknown,
+	defaults: SanitizedPluginSettings,
+	limits: { maxSessions: number; maxMessagesPerSession: number }
+): SanitizedPluginSettings {
+	const data =
+		raw && typeof raw === "object" && !Array.isArray(raw)
+			? (raw as Record<string, unknown>)
+			: {};
+	const validRoles = new Set(["user", "assistant", "error", "status"]);
+	const validChangeKinds = new Set(["created", "modified", "deleted"]);
+
+	const sanitizeMessages = (rawMessages: unknown[]): SanitizedChatMessage[] => {
+		const out: SanitizedChatMessage[] = [];
+		for (const entry of rawMessages) {
+			if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+			const rec = entry as Record<string, unknown>;
+			if (typeof rec.role !== "string" || !validRoles.has(rec.role)) continue;
+			if (typeof rec.text !== "string") continue;
+			const msg: SanitizedChatMessage = {
+				role: rec.role as SanitizedChatMessage["role"],
+				text: rec.text,
+			};
+			if (typeof rec.elapsedSec === "string") {
+				msg.elapsedSec = rec.elapsedSec;
+			}
+			if (Array.isArray(rec.changes)) {
+				const cleanChanges: SanitizedChangeSummary[] = [];
+				for (const ch of rec.changes) {
+					if (!ch || typeof ch !== "object" || Array.isArray(ch)) continue;
+					const c = ch as Record<string, unknown>;
+					if (
+						typeof c.path === "string" &&
+						typeof c.kind === "string" &&
+						validChangeKinds.has(c.kind)
+					) {
+						cleanChanges.push({
+							path: c.path,
+							kind: c.kind as SanitizedChangeSummary["kind"],
+						});
+					}
+				}
+				if (cleanChanges.length > 0) {
+					msg.changes = cleanChanges;
+				}
+			}
+			out.push(msg);
+		}
+		return out.slice(-limits.maxMessagesPerSession);
+	};
+
+	const sanitizedSessions: SanitizedChatSession[] = [];
+	if (Array.isArray(data.sessions)) {
+		for (const s of data.sessions) {
+			if (!s || typeof s !== "object" || Array.isArray(s)) continue;
+			const obj = s as Record<string, unknown>;
+			if (
+				typeof obj.id !== "string" ||
+				!obj.id ||
+				typeof obj.title !== "string" ||
+				!Array.isArray(obj.messages)
+			) {
+				continue;
+			}
+			sanitizedSessions.push({
+				id: obj.id,
+				title: obj.title,
+				conversationId: typeof obj.conversationId === "string" ? obj.conversationId : null,
+				updatedAt:
+					typeof obj.updatedAt === "number" && Number.isFinite(obj.updatedAt)
+						? obj.updatedAt
+						: Date.now(),
+				messages: sanitizeMessages(obj.messages),
+			});
+			if (sanitizedSessions.length >= limits.maxSessions) break;
+		}
+	}
+
+	const unavailableModels = Array.isArray(data.unavailableModels)
+		? Array.from(
+				new Set(
+					data.unavailableModels.filter(
+						(id: unknown): id is string => typeof id === "string" && id.trim().length > 0
+					)
+				)
+			)
+		: [];
+
+	const cachedModels = Array.isArray(data.cachedModels)
+		? data.cachedModels.filter(
+				(m: unknown): m is ParsedModelOption =>
+					Boolean(m) &&
+					typeof m === "object" &&
+					!Array.isArray(m) &&
+					typeof (m as ParsedModelOption).id === "string" &&
+					typeof (m as ParsedModelOption).label === "string"
+			)
+		: [];
+
+	return {
+		binaryPath:
+			typeof data.binaryPath === "string" ? data.binaryPath : defaults.binaryPath,
+		defaultMode:
+			data.defaultMode === "plan" ||
+			data.defaultMode === "accept-edits" ||
+			data.defaultMode === "auto"
+				? data.defaultMode
+				: defaults.defaultMode,
+		selectedModel:
+			typeof data.selectedModel === "string"
+				? data.selectedModel
+				: defaults.selectedModel,
+		includeActiveNote:
+			typeof data.includeActiveNote === "boolean"
+				? data.includeActiveNote
+				: defaults.includeActiveNote,
+		vaultSafetyGuard:
+			typeof data.vaultSafetyGuard === "boolean"
+				? data.vaultSafetyGuard
+				: defaults.vaultSafetyGuard,
+		excludedFolders:
+			typeof data.excludedFolders === "string"
+				? data.excludedFolders
+				: defaults.excludedFolders,
+		hiddenModels:
+			typeof data.hiddenModels === "string"
+				? data.hiddenModels
+				: defaults.hiddenModels,
+		unavailableModels,
+		cachedModels,
+		sessions: sanitizedSessions,
+		activeSessionId:
+			typeof data.activeSessionId === "string" ? data.activeSessionId : "",
+	};
+}
+
 export function compareSemverDesc(a: string, b: string): number {
 	const parse = (v: string) =>
 		v
@@ -233,11 +504,13 @@ export function extractAgyErrorLine(line: string): string {
 	const jsonPart = trimmed.slice("AGY_ERROR:".length).trim();
 	try {
 		const parsed = JSON.parse(jsonPart) as StreamJsonPayload;
-		if (typeof parsed.short_error === "string" && parsed.short_error.trim()) {
-			return parsed.short_error.trim();
-		}
-		if (typeof parsed.error === "string" && parsed.error.trim()) {
-			return parsed.error.trim();
+		if (parsed && typeof parsed === "object") {
+			if (typeof parsed.short_error === "string" && parsed.short_error.trim()) {
+				return parsed.short_error.trim();
+			}
+			if (typeof parsed.error === "string" && parsed.error.trim()) {
+				return parsed.error.trim();
+			}
 		}
 	} catch {
 		return jsonPart;

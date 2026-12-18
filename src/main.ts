@@ -36,11 +36,13 @@ import {
 	parseModelsOutput,
 	filterVisibleModels,
 	compareSemverDesc,
+	consumeNdjsonChunk,
+	parseNdjsonLine,
+	sanitizePluginSettings,
 	computeLineDiff,
 	classifyCliError,
 } from "./utils";
 import type {
-	StreamJsonPayload,
 	ClassifiedCliError,
 } from "./utils";
 
@@ -871,124 +873,11 @@ export default class AntigravityChatPlugin extends Plugin {
 	}
 
 	async loadSettings() {
-		const raw = (await this.loadData()) as Record<string, unknown> | null;
-		const data = raw ?? {};
-		const validRoles = new Set(["user", "assistant", "error", "status"]);
-		const validChangeKinds = new Set(["created", "modified", "deleted"]);
-
-		const sanitizeMessages = (rawMessages: unknown[]): ChatMessageRecord[] => {
-			const out: ChatMessageRecord[] = [];
-			for (const entry of rawMessages) {
-				if (!entry || typeof entry !== "object") continue;
-				const rec = entry as Record<string, unknown>;
-				if (typeof rec.role !== "string" || !validRoles.has(rec.role)) continue;
-				if (typeof rec.text !== "string") continue;
-				const msg: ChatMessageRecord = {
-					role: rec.role as ChatMessageRecord["role"],
-					text: rec.text,
-				};
-				if (typeof rec.elapsedSec === "string") {
-					msg.elapsedSec = rec.elapsedSec;
-				}
-				if (Array.isArray(rec.changes)) {
-					const cleanChanges: SavedChangeSummary[] = [];
-					for (const ch of rec.changes) {
-						if (!ch || typeof ch !== "object") continue;
-						const c = ch as Record<string, unknown>;
-						if (
-							typeof c.path === "string" &&
-							typeof c.kind === "string" &&
-							validChangeKinds.has(c.kind)
-						) {
-							cleanChanges.push({
-								path: c.path,
-								kind: c.kind as SavedChangeSummary["kind"],
-							});
-						}
-					}
-					if (cleanChanges.length > 0) {
-						msg.changes = cleanChanges;
-					}
-				}
-				out.push(msg);
-			}
-			return out.slice(-MAX_MESSAGES_PER_SESSION);
-		};
-
-		const sanitizedSessions: ChatSessionRecord[] = [];
-		if (Array.isArray(data.sessions)) {
-			for (const s of data.sessions) {
-				if (!s || typeof s !== "object") continue;
-				const obj = s as Record<string, unknown>;
-				if (
-					typeof obj.id !== "string" ||
-					typeof obj.title !== "string" ||
-					!Array.isArray(obj.messages)
-				) {
-					continue;
-				}
-				sanitizedSessions.push({
-					id: obj.id,
-					title: obj.title,
-					conversationId: typeof obj.conversationId === "string" ? obj.conversationId : null,
-					updatedAt:
-						typeof obj.updatedAt === "number" && Number.isFinite(obj.updatedAt)
-							? obj.updatedAt
-							: Date.now(),
-					messages: sanitizeMessages(obj.messages),
-				});
-				if (sanitizedSessions.length >= MAX_SAVED_SESSIONS) break;
-			}
-		}
-
-		this.settings = {
-			binaryPath:
-				typeof data.binaryPath === "string"
-					? data.binaryPath
-					: DEFAULT_SETTINGS.binaryPath,
-			defaultMode:
-				data.defaultMode === "plan" ||
-				data.defaultMode === "accept-edits" ||
-				data.defaultMode === "auto"
-					? data.defaultMode
-					: DEFAULT_SETTINGS.defaultMode,
-			selectedModel:
-				typeof data.selectedModel === "string"
-					? data.selectedModel
-					: DEFAULT_SETTINGS.selectedModel,
-			includeActiveNote:
-				typeof data.includeActiveNote === "boolean"
-					? data.includeActiveNote
-					: DEFAULT_SETTINGS.includeActiveNote,
-			vaultSafetyGuard:
-				typeof data.vaultSafetyGuard === "boolean"
-					? data.vaultSafetyGuard
-					: DEFAULT_SETTINGS.vaultSafetyGuard,
-			excludedFolders:
-				typeof data.excludedFolders === "string"
-					? data.excludedFolders
-					: DEFAULT_SETTINGS.excludedFolders,
-			hiddenModels:
-				typeof data.hiddenModels === "string"
-					? data.hiddenModels
-					: DEFAULT_SETTINGS.hiddenModels,
-			unavailableModels: Array.isArray(data.unavailableModels)
-				? data.unavailableModels.filter(
-						(id: unknown): id is string => typeof id === "string" && id.length > 0
-					)
-				: [],
-			cachedModels: Array.isArray(data.cachedModels)
-				? data.cachedModels.filter(
-						(m: unknown): m is ModelOption =>
-							Boolean(m) &&
-							typeof (m as ModelOption).id === "string" &&
-							typeof (m as ModelOption).label === "string"
-					)
-				: [],
-			sessions: sanitizedSessions,
-			activeSessionId:
-				typeof data.activeSessionId === "string" ? data.activeSessionId : "",
-		};
+		const raw = (await this.loadData()) as unknown;
+		this.settings = sanitizePluginSettings(raw, DEFAULT_SETTINGS, {
+			maxSessions: MAX_SAVED_SESSIONS,
+			maxMessagesPerSession: MAX_MESSAGES_PER_SESSION,
+		});
 	}
 
 	saveSettings(): Promise<void> {
@@ -3152,117 +3041,73 @@ class AntigravityChatView extends ItemView {
 
 		const handleNdjsonLine = (rawLine: string) => {
 			if (currentTurn !== this.turnCounter) return;
-			const line = stripAnsi(rawLine).trim();
-			if (!line) return;
+			const parsed = parseNdjsonLine(rawLine);
+			if (!parsed) return;
 
-			const agyErr = extractAgyErrorLine(line);
-			if (agyErr) {
-				errorText = agyErr;
-				return;
+			if (parsed.conversationId) {
+				this.conversationId = parsed.conversationId;
+			}
+			if (parsed.model) {
+				reportedModel = parsed.model;
+			}
+			if (parsed.errorText) {
+				errorText = parsed.errorText;
 			}
 
-			try {
-				const obj = JSON.parse(line) as StreamJsonPayload;
-				const convId =
-					obj.conversation_id ??
-					obj.init?.conversation_id ??
-					obj.step_update?.conversation_id ??
-					obj.result?.conversation_id;
-				if (typeof convId === "string" && convId) {
-					this.conversationId = convId;
-				}
-
-				const evModel =
-					obj.result?.model ??
-					obj.init?.model ??
-					obj.step_update?.model ??
-					obj.model;
-				if (typeof evModel === "string" && evModel.trim()) {
-					reportedModel = evModel.trim();
-				}
-
-				if (typeof obj.short_error === "string" && obj.short_error) {
-					errorText = obj.short_error;
-				} else if (typeof obj.error === "string" && obj.error) {
-					errorText = obj.error;
-				}
-
-				const eventName = typeof obj.event === "string" ? obj.event : "";
-
-				if (eventName === "step_update" && obj.step_update) {
-					const step = obj.step_update;
-					const stepType = typeof step.step_type === "string" ? step.step_type : "";
-					const toolName =
-						typeof step.tool_name === "string" ? step.tool_name : undefined;
-					const stepIndex =
-						typeof step.step_index === "number" ? step.step_index : null;
-
-					if (stepType === "agent_response") {
-						clearLiveStep();
-						if (
-							stepIndex !== null &&
-							activeResponseStepIndex !== null &&
-							stepIndex !== activeResponseStepIndex
-						) {
-							streamedText = "";
-						}
-						if (stepIndex !== null) {
-							activeResponseStepIndex = stepIndex;
-						}
-
-						if (typeof step.text_delta === "string" && step.text_delta.length > 0) {
-							if (!streamPreviewEl) {
-								botBubble.empty();
-								streamPreviewEl = botBubble.createDiv({
-									cls: "ag-streaming-preview",
-								});
-							}
-							streamedText += step.text_delta;
-							if (this.streamFlushTimer === null) {
-								this.streamFlushTimer = window.setTimeout(() => {
-									this.streamFlushTimer = null;
-									if (streamPreviewEl && currentTurn === this.turnCounter) {
-										window.requestAnimationFrame(() => {
-											if (streamPreviewEl && currentTurn === this.turnCounter) {
-												streamPreviewEl.setText(streamedText);
-												scrollToBottom(false);
-											}
-										});
-									}
-								}, 65);
-							}
-						}
-					} else if (
-						stepType &&
-						stepType !== "user_input" &&
-						stepType !== "error_message"
-					) {
-						const friendlyLabel = formatStepLabel(stepType, toolName);
-						if (!streamPreviewEl) {
-							this.renderThinkingState(botBubble, friendlyLabel);
-						} else {
-							setLiveStep(`${friendlyLabel}...`);
-						}
-					}
-				} else if (eventName === "result" && obj.result) {
+			if (parsed.stepUpdate) {
+				const { stepType, toolName, stepIndex, textDelta } = parsed.stepUpdate;
+				if (stepType === "agent_response") {
 					clearLiveStep();
-					const res = obj.result;
-					if (typeof res.response === "string" && res.response.trim()) {
-						finalResultText = res.response.trim();
-					}
 					if (
-						typeof res.status === "string" &&
-						res.status !== "SUCCESS" &&
-						!finalResultText
+						stepIndex !== null &&
+						activeResponseStepIndex !== null &&
+						stepIndex !== activeResponseStepIndex
 					) {
-						errorText =
-							typeof res.error === "string" && res.error
-								? res.error
-								: `Stato CLI: ${res.status}`;
+						streamedText = "";
+					}
+					if (stepIndex !== null) {
+						activeResponseStepIndex = stepIndex;
+					}
+
+					if (textDelta && textDelta.length > 0) {
+						if (!streamPreviewEl) {
+							botBubble.empty();
+							streamPreviewEl = botBubble.createDiv({
+								cls: "ag-streaming-preview",
+							});
+						}
+						streamedText += textDelta;
+						if (this.streamFlushTimer === null) {
+							this.streamFlushTimer = window.setTimeout(() => {
+								this.streamFlushTimer = null;
+								if (streamPreviewEl && currentTurn === this.turnCounter) {
+									window.requestAnimationFrame(() => {
+										if (streamPreviewEl && currentTurn === this.turnCounter) {
+											streamPreviewEl.setText(streamedText);
+											scrollToBottom(false);
+										}
+									});
+								}
+							}, 65);
+						}
+					}
+				} else if (
+					stepType &&
+					stepType !== "user_input" &&
+					stepType !== "error_message"
+				) {
+					const friendlyLabel = formatStepLabel(stepType, toolName);
+					if (!streamPreviewEl) {
+						this.renderThinkingState(botBubble, friendlyLabel);
+					} else {
+						setLiveStep(`${friendlyLabel}...`);
 					}
 				}
-			} catch {
-				// Ignora righe non JSON
+			} else if (parsed.result) {
+				clearLiveStep();
+				if (parsed.result.response) {
+					finalResultText = parsed.result.response;
+				}
 			}
 		};
 
@@ -3277,9 +3122,8 @@ class AntigravityChatView extends ItemView {
 				typeof chunk === "string"
 					? chunk
 					: stdoutDecoder.decode(chunk as Uint8Array, { stream: true });
-			lineBuffer += decoded;
-			const lines = lineBuffer.split("\n");
-			lineBuffer = lines.pop() ?? "";
+			const { lines, remainder } = consumeNdjsonChunk(lineBuffer, decoded);
+			lineBuffer = remainder;
 			for (const l of lines) {
 				handleNdjsonLine(l);
 			}
@@ -3296,9 +3140,11 @@ class AntigravityChatView extends ItemView {
 			if (stderrBuf.length > 16384) {
 				stderrBuf = stderrBuf.slice(-16384);
 			}
-			stderrLineBuffer += textChunk;
-			const errLines = stderrLineBuffer.split("\n");
-			stderrLineBuffer = errLines.pop() ?? "";
+			const { lines: errLines, remainder: errRem } = consumeNdjsonChunk(
+				stderrLineBuffer,
+				textChunk
+			);
+			stderrLineBuffer = errRem;
 			for (const errLine of errLines) {
 				const agyErr = extractAgyErrorLine(errLine);
 				if (agyErr) {

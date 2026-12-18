@@ -140,6 +140,119 @@ describe("parseModelsOutput e filterVisibleModels", () => {
 	});
 });
 
+describe("consumeNdjsonChunk e parseNdjsonLine", () => {
+	it("ricompone chunk spezzati a metà riga anche con CRLF", () => {
+		const step1 = utils.consumeNdjsonChunk("", '{"event":"init","convers');
+		assert.deepEqual(step1.lines, []);
+		const step2 = utils.consumeNdjsonChunk(
+			step1.remainder,
+			'ation_id":"c1"}\r\n{"event":"result","result":{"response":"OK"}}\r\nparziale'
+		);
+		assert.equal(step2.lines.length, 2);
+		assert.equal(step2.remainder, "parziale");
+		assert.equal(utils.parseNdjsonLine(step2.lines[0])?.conversationId, "c1");
+		assert.equal(utils.parseNdjsonLine(step2.lines[1])?.result?.response, "OK");
+	});
+
+	it("gestisce step_update, errori AGY_ERROR, result falliti e JSON corrotti/null", () => {
+		assert.equal(utils.parseNdjsonLine(""), null);
+		assert.equal(utils.parseNdjsonLine("non-json"), null);
+		assert.equal(utils.parseNdjsonLine("null"), null);
+		assert.equal(utils.parseNdjsonLine("[1,2,3]"), null);
+
+		const stepEv = utils.parseNdjsonLine(
+			JSON.stringify({
+				event: "step_update",
+				step_update: { step_type: "agent_response", step_index: 2, text_delta: "ciao" },
+			})
+		);
+		assert.equal(stepEv?.stepUpdate?.stepType, "agent_response");
+		assert.equal(stepEv?.stepUpdate?.stepIndex, 2);
+		assert.equal(stepEv?.stepUpdate?.textDelta, "ciao");
+
+		const errEv = utils.parseNdjsonLine('AGY_ERROR: {"short_error":"Quota exceeded"}');
+		assert.equal(errEv?.errorText, "Quota exceeded");
+
+		const failRes = utils.parseNdjsonLine(
+			JSON.stringify({ event: "result", result: { status: "FAILED", error: "Model denied" } })
+		);
+		assert.equal(failRes?.errorText, "Model denied");
+	});
+});
+
+describe("sanitizePluginSettings", () => {
+	const defaults = {
+		binaryPath: "",
+		defaultMode: "accept-edits",
+		selectedModel: "",
+		includeActiveNote: true,
+		vaultSafetyGuard: false,
+		excludedFolders: "",
+		hiddenModels: "",
+		unavailableModels: [],
+		cachedModels: [],
+		sessions: [],
+		activeSessionId: "",
+	};
+
+	it("gestisce data.json nullo, primitivo o con tipi corrotti senza crash", () => {
+		const fromNull = utils.sanitizePluginSettings(null, defaults, {
+			maxSessions: 5,
+			maxMessagesPerSession: 10,
+		});
+		assert.deepEqual(fromNull, defaults);
+
+		const corrupted = {
+			binaryPath: 123,
+			defaultMode: "modalita-inesistente",
+			includeActiveNote: "yes",
+			unavailableModels: ["m1", "", 42, "m1"],
+			cachedModels: [{ id: "g1", label: "G1" }, { id: 99 }, null],
+			sessions: [
+				null,
+				{ id: "", title: "vuoto", messages: [] },
+				{
+					id: "s1",
+					title: "Chat valida",
+					conversationId: 999,
+					updatedAt: Number.NaN,
+					messages: [
+						null,
+						{ role: "hacker", text: "nope" },
+						{ role: "user", text: 123 },
+						{
+							role: "assistant",
+							text: "ok",
+							elapsedSec: "1.2",
+							changes: [
+								{ path: "a.md", kind: "modified" },
+								{ path: "b.md", kind: "invalid" },
+							],
+						},
+					],
+				},
+			],
+		};
+
+		const clean = utils.sanitizePluginSettings(corrupted, defaults, {
+			maxSessions: 5,
+			maxMessagesPerSession: 10,
+		});
+		assert.equal(clean.binaryPath, "");
+		assert.equal(clean.defaultMode, "accept-edits");
+		assert.equal(clean.includeActiveNote, true);
+		assert.deepEqual(clean.unavailableModels, ["m1"]);
+		assert.deepEqual(clean.cachedModels, [{ id: "g1", label: "G1" }]);
+		assert.equal(clean.sessions.length, 1);
+		assert.equal(clean.sessions[0].conversationId, null);
+		assert.equal(Number.isFinite(clean.sessions[0].updatedAt), true);
+		assert.equal(clean.sessions[0].messages.length, 1);
+		assert.deepEqual(clean.sessions[0].messages[0].changes, [
+			{ path: "a.md", kind: "modified" },
+		]);
+	});
+});
+
 describe("formatRelativeDate e extractAgyErrorLine", () => {
 	it("formatta date relative ed estrae AGY_ERROR", () => {
 		const now = Date.now();

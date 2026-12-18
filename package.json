@@ -1,12 +1,13 @@
 {
   "name": "obsidian-antigravity-chat",
-  "version": "1.2.15",
+  "version": "1.2.16",
   "description": "Chat integrata nel vault Obsidian tramite Antigravity CLI",
   "main": "main.js",
   "scripts": {
     "dev": "node esbuild.config.mjs",
     "build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
-    "test": "node --test tests/utils.test.mjs"
+    "test": "node --test tests/utils.test.mjs",
+    "check": "node scripts/check-obsidian-rules.mjs"
   },
   "devDependencies": {
     "@types/node": "^20.11.0",
