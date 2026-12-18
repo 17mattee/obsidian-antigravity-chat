@@ -877,6 +877,10 @@
 }
 
 /* Diff Preview Modal */
+.ag-diff-modal {
+  width: min(760px, 90vw);
+}
+
 .ag-diff-modal .modal-content {
   display: flex;
   flex-direction: column;
@@ -961,33 +965,27 @@
 
 /* Responsive breakpoint per sidebar stretta */
 @container ag-sidebar (max-width: 310px) {
-  .ag-chat-container {
-    padding: 8px 8px 10px;
-  }
-
   .ag-composer-footer {
-    flex-wrap: wrap;
-    row-gap: 6px;
+    flex-wrap: nowrap;
+    align-items: flex-end;
+    gap: 6px;
   }
 
   .ag-footer-left {
-    flex: 1 1 100%;
-    width: 100%;
+    flex: 1 1 0;
+    min-width: 0;
     flex-wrap: wrap;
+    row-gap: 5px;
     overflow: visible;
   }
 
   .ag-context-chip {
-    max-width: calc(100% - 32px);
+    max-width: calc(100% - 30px);
   }
 
   .ag-model-row {
-    flex: 1 1 calc(100% - 36px);
+    flex: 1 1 100%;
     min-width: 0;
-  }
-
-  .ag-send-btn {
-    margin-left: auto;
   }
 }
 

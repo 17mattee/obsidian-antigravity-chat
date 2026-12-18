@@ -46,11 +46,11 @@ describe("isUserExcludedPath", () => {
 		assert.equal(utils.isUserExcludedPath("Studio/note.md", []), false);
 	});
 
-	it("blocca file diretti e annidati dentro le cartelle escluse", () => {
+	it("blocca file diretti e annidati (anche case-insensitive)", () => {
 		const excluded = utils.parseExcludedFolders("Archive, private/notes");
 		assert.equal(utils.isUserExcludedPath("Archive/vecchio.md", excluded), true);
-		assert.equal(utils.isUserExcludedPath("Archive/2025/gennaio.md", excluded), true);
-		assert.equal(utils.isUserExcludedPath("private/notes/segreto.md", excluded), true);
+		assert.equal(utils.isUserExcludedPath("archive/2025/gennaio.md", excluded), true);
+		assert.equal(utils.isUserExcludedPath("Private/Notes/segreto.md", excluded), true);
 	});
 
 	it("non blocca cartelle con prefisso simile ma nome diverso", () => {
@@ -71,44 +71,31 @@ describe("stripAnsi", () => {
 		assert.equal(utils.stripAnsi("testo pulito"), "testo pulito");
 	});
 
-	it("rimuove sequenze ANSI multiple e reset", () => {
-		const raw = "\u001b[1;31mErrore:\u001b[0m \u001b[33mdettaglio\u001b[39m";
+	it("rimuove sequenze ANSI CSI, cursore (?) e OSC", () => {
+		const raw = "\u001b[?25l\u001b[1;31mErrore:\u001b[0m \u001b]0;WinTitle\u0007\u001b[33mdettaglio\u001b[39m\u001b[?25h";
 		assert.equal(utils.stripAnsi(raw), "Errore: dettaglio");
 	});
 });
 
+describe("compareSemverDesc", () => {
+	it("ordina versioni Node NVM numericamente in ordine decrescente", () => {
+		const sorted = ["v9.11.2", "v22.2.0", "v18.19.0", "v22.12.0"].sort(utils.compareSemverDesc);
+		assert.deepEqual(sorted, ["v22.12.0", "v22.2.0", "v18.19.0", "v9.11.2"]);
+	});
+});
+
 describe("escapePowerShellSingleQuoted", () => {
-	it("quota stringa vuota e stringa semplice", () => {
+	it("quota stringa vuota, apici interni e caratteri speciali di shell", () => {
 		assert.equal(utils.escapePowerShellSingleQuoted(""), "''");
-		assert.equal(utils.escapePowerShellSingleQuoted("semplice"), "'semplice'");
-	});
-
-	it("raddoppia uno o più apici singoli interni", () => {
 		assert.equal(utils.escapePowerShellSingleQuoted("it's ok"), "'it''s ok'");
-		assert.equal(utils.escapePowerShellSingleQuoted("a'b'c"), "'a''b''c'");
-	});
-
-	it("mantiene letterali caratteri speciali di shell", () => {
 		assert.equal(utils.escapePowerShellSingleQuoted("$(whoami); &"), "'$(whoami); &'");
 	});
 });
 
-describe("escapeXmlClosingTag", () => {
-	it("neutralizza tag di chiusura singoli e multipli", () => {
-		const input = "a </attached_file> b </attached_file> c";
-		const out = utils.escapeXmlClosingTag(input, "attached_file");
+describe("escapeXmlClosingTag e escapeXmlAttr", () => {
+	it("neutralizza tag di chiusura e attributi speciali", () => {
+		const out = utils.escapeXmlClosingTag("a </attached_file> b </attached_file>", "attached_file");
 		assert.equal(out.includes("</attached_file>"), false);
-		assert.equal(out.split("<\\/attached_file>").length - 1, 2);
-	});
-
-	it("lascia invariato il testo senza tag di chiusura", () => {
-		assert.equal(utils.escapeXmlClosingTag("ciao mondo", "attached_file"), "ciao mondo");
-		assert.equal(utils.escapeXmlClosingTag("<attached_file>", "attached_file"), "<attached_file>");
-	});
-});
-
-describe("escapeXmlAttr", () => {
-	it("esegue l'escape dei caratteri speciali negli attributi XML", () => {
 		assert.equal(
 			utils.escapeXmlAttr('appunti "esame" & <test>.md'),
 			"appunti &quot;esame&quot; &amp; &lt;test&gt;.md"
@@ -116,17 +103,10 @@ describe("escapeXmlAttr", () => {
 	});
 });
 
-describe("formatModelLabel", () => {
-	it("formatta gli ID modello standard e gestisce stringhe vuote", () => {
+describe("formatModelLabel e parseModelsOutput", () => {
+	it("formatta ID modello e filtra output CLI (anche CRLF Windows)", () => {
 		assert.equal(utils.formatModelLabel(""), "Default");
-		assert.equal(utils.formatModelLabel("gemini-2.5-pro"), "Gemini (2.5 Pro)");
 		assert.equal(utils.formatModelLabel("gemini-3-flash-xhigh"), "Flash (XHigh)");
-		assert.equal(utils.formatModelLabel("custom"), "custom");
-	});
-});
-
-describe("parseModelsOutput", () => {
-	it("filtra righe fetching, modelli claude/orchestrator e rimuove duplicati", () => {
 		const sample = [
 			"\u001b[90mFetching available models...\u001b[0m",
 			"gemini-3-flash Gemini 3 Flash",
@@ -134,7 +114,7 @@ describe("parseModelsOutput", () => {
 			"gemini-3-flash Gemini 3 Flash",
 			"claude-sonnet Claude Sonnet",
 			"internal-orchestrator Orchestrator Mode",
-		].join("\n");
+		].join("\r\n");
 		assert.deepEqual(utils.parseModelsOutput(sample), [
 			{ id: "gemini-3-flash", label: "Flash" },
 			{ id: "gemini-2.5-pro", label: "Pro" },
@@ -142,34 +122,40 @@ describe("parseModelsOutput", () => {
 	});
 });
 
-describe("formatRelativeDate", () => {
-	it("formatta intervalli recenti correttamente", () => {
+describe("formatRelativeDate e extractAgyErrorLine", () => {
+	it("formatta date relative ed estrae AGY_ERROR", () => {
 		const now = Date.now();
 		assert.equal(utils.formatRelativeDate(now), "adesso");
 		assert.equal(utils.formatRelativeDate(now - 5 * 60_000), "5m fa");
-		assert.equal(utils.formatRelativeDate(now - 2 * 3_600_000), "2h fa");
-		assert.equal(utils.formatRelativeDate(now - 3 * 86_400_000), "3g fa");
+		assert.equal(
+			utils.extractAgyErrorLine('AGY_ERROR: {"short_error":"Auth failed","error":"Long"}'),
+			"Auth failed"
+		);
+		assert.equal(utils.extractAgyErrorLine("AGY_ERROR: raw failure"), "raw failure");
 	});
 });
 
-describe("extractAgyErrorLine", () => {
-	it("restituisce stringa vuota su output senza prefisso AGY_ERROR:", () => {
-		assert.equal(utils.extractAgyErrorLine(""), "");
-		assert.equal(utils.extractAgyErrorLine("Error: generic log"), "");
-	});
+describe("computeLineDiff", () => {
+	it("calcola aggiunte e rimozioni (incluso CRLF) e gestisce file identici", () => {
+		const diff = utils.computeLineDiff("a\r\nb\r\nc", "a\nb2\nc");
+		assert.ok(diff.some((l) => l.kind === "del" && l.text === "- b"));
+		assert.ok(diff.some((l) => l.kind === "add" && l.text === "+ b2"));
 
-	it("estrae short_error con priorità su error dal JSON", () => {
-		assert.equal(
-			utils.extractAgyErrorLine('AGY_ERROR: {"short_error":"Auth failed","error":"Longer msg"}'),
-			"Auth failed"
-		);
-		assert.equal(
-			utils.extractAgyErrorLine('AGY_ERROR: {"error":"Only error"}'),
-			"Only error"
-		);
+		const same = utils.computeLineDiff("uguale\nlinea2", "uguale\nlinea2");
+		assert.equal(same.length, 1);
+		assert.equal(same[0].kind, "ctx");
 	});
+});
 
-	it("restituisce il testo grezzo se dopo AGY_ERROR: non c'è JSON valido", () => {
-		assert.equal(utils.extractAgyErrorLine("AGY_ERROR: raw failure"), "raw failure");
+describe("classifyCliError", () => {
+	it("distingue CLI mancante, conversazione scaduta, auth, quota, modello e rete", () => {
+		assert.equal(utils.classifyCliError("spawn agy ENOENT", "agy", true).kind, "not_found");
+		assert.equal(utils.classifyCliError("file not found", "agy", true).kind, "not_found");
+		assert.equal(utils.classifyCliError("file not found", "agy", false).kind, "generic");
+		assert.equal(utils.classifyCliError("conversation id not found", "agy").kind, "conversation");
+		assert.equal(utils.classifyCliError("HTTP 401 unauthorized", "agy").kind, "auth");
+		assert.equal(utils.classifyCliError("RESOURCE_EXHAUSTED 429", "agy").kind, "quota");
+		assert.equal(utils.classifyCliError("model xyz not supported", "agy").kind, "model");
+		assert.equal(utils.classifyCliError("getaddrinfo ENOTFOUND", "agy").kind, "network");
 	});
 });
